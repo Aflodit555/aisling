@@ -88,7 +88,7 @@ export async function createRig(model: Live2DModel, random = Math.random): Promi
       expressions.set(Name, parseExpression(await response.json()))
     }
     catch {
-      // A missing expression file only removes that look.
+      // A failed expression load leaves pose offsets and other expressions available.
     }
   }))
 

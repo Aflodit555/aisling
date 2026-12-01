@@ -13,7 +13,7 @@
  */
 
 export interface MouthSignalConfig {
-  /** Raw level (0..1) that maps to full openness (1.0). */
+  /** Raw level (0..1) that maps to a full normalized envelope (1.0), before smoothing. */
   reference: number
   /** Normalized envelope below which a sample counts as silence (noise floor). */
   silenceFloor: number

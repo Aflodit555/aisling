@@ -40,11 +40,7 @@ export const DEFAULT_MOUTH_SIGNAL_CONFIG: MouthSignalConfig = {
 }
 
 export interface MouthSignal {
-  /**
-   * Feed one frame. `rawLevel` may be `undefined` when no analysable audio is
-   * available (e.g. a suspended AudioContext) — the current level is held
-   * rather than treated as silence.
-   */
+  /** Feed one frame; undefined or non-finite samples hold the current openness. */
   update(rawLevel: number | undefined, speaking: boolean, dtMs: number): number
   /** Resets smoothing and hold state (idempotent). */
   reset(): void

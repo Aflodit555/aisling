@@ -26,7 +26,7 @@ export interface ParameterSampleContext {
 export interface ParameterSource {
   /** Stable identity, e.g. 'manual-pose' or 'speech-mouth'. */
   id: string
-  /** Higher priority wins for overlapping parameters. */
+  /** Higher priorities run later and can override or build on earlier claims. */
   priority: number
   /** Parameters this source targets. */
   targets: ReadonlySet<string>

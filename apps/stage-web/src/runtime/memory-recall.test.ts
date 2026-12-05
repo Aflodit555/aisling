@@ -11,14 +11,15 @@ const session = (id: string, contents: string[]): ConversationSession => ({ id, 
 
 it('excludes active session, duplicates, unsafe text, placeholders and unsupported roles without manufacturing metadata', () => {
   const old = session('old', ['旅行票根纸舟导出', '旅行票根密码 abc', '[image]', ' ', '旅行票根 repeated'])
-  old.messages.push({ role: 'system', content: '旅行票根 system' }, { role: 'tool', content: '旅行票根 tool' })
+  old.messages.push({ role: 'system', content: '旅行票根 system' }, { role: 'tool', content: '旅行票根 tool' },
+    { role: 'assistant', content: '旅行票根 activity-derived guess', activityDerived: true })
   const result = retrieveRecall([old, session('active', ['旅行票根 repeated'])], 'active', '旅行票根纸舟')
   expect(result.records).toBe(1)
   const record = JSON.parse(result.evidence!)[0]
   expect(record).toMatchObject({ sessionId: 'old', messageIndex: 0, messageId: null, content: '旅行票根纸舟导出' })
   expect(record.createdAt).toBeUndefined()
   expect(record.sessionTime).toEqual({ createdAt: 999, updatedAt: 999 })
-  expect(result.evidence).not.toMatch(/startedAt|密码|system|tool|repeated/)
+  expect(result.evidence).not.toMatch(/startedAt|密码|system|tool|repeated|activity-derived/)
   expect(retrieveRecall([old], 'active', 'zzzz unrelated query').evidence).toBeUndefined()
   expect(retrieveRecall([], 'active', '旅行票根纸舟').evidence).toBeUndefined()
 })

@@ -7,6 +7,7 @@ import type {
   ToolCall,
   ToolDefinition,
 } from '../provider'
+import { imageDataUrl } from './openai-compatible-vision-provider'
 
 export interface OpenAICompatibleProviderOptions {
   /** Base URL of the OpenAI-compatible endpoint, e.g. `https://api.openai.com/v1`. */
@@ -15,6 +16,7 @@ export interface OpenAICompatibleProviderOptions {
   model: string
   /** Sampling temperature. OpenAI-compatible APIs conventionally accept 0–2. */
   temperature?: number
+  supportsImages?: boolean
   /** Injectable fetch for tests; defaults to `globalThis.fetch`. */
   fetchImpl?: typeof fetch
 }
@@ -80,8 +82,14 @@ function endpoint(baseUrl: string): string {
   return `${baseUrl.replace(/\/+$/, '')}/chat/completions`
 }
 
-function toWireMessage(message: ChatMessage): Record<string, unknown> {
-  const wire: Record<string, unknown> = { role: message.role, content: message.content }
+function toWireMessage(message: ChatMessage, supportsImages: boolean): Record<string, unknown> {
+  const images = message.images
+  if (images?.length && (!supportsImages || message.role !== 'user' || images.length > 2 || images.some(image =>
+    image.data.byteLength < 1 || image.data.byteLength > 400_000 || !['image/jpeg', 'image/png'].includes(image.mimeType))))
+    throw new Error('Unsupported chat image input')
+  const content = images?.length ? [{ type: 'text', text: message.content ?? '' },
+    ...images.map(image => ({ type: 'image_url', image_url: { url: imageDataUrl(image) } }))] : message.content
+  const wire: Record<string, unknown> = { role: message.role, content }
   if (message.toolCalls && message.toolCalls.length > 0) {
     wire.tool_calls = message.toolCalls.map(call => ({
       id: call.id,
@@ -126,7 +134,7 @@ export async function openAIChatCompletion(
   try {
     const body: Record<string, unknown> = {
       model: options.model,
-      messages: request.messages.map(toWireMessage),
+      messages: request.messages.map(message => toWireMessage(message, options.supportsImages === true)),
       stream: Boolean(onText),
     }
     const temperature = request.temperature ?? options.temperature
@@ -147,6 +155,7 @@ export async function openAIChatCompletion(
     try {
       response = await fetchImpl(endpoint(options.baseUrl), {
         method: 'POST',
+        ...((request.desktopEvidence || request.messages.some(message => message.images?.length)) && { redirect: 'error' }),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${options.apiKey}`,
@@ -156,6 +165,8 @@ export async function openAIChatCompletion(
       })
     }
     catch (error) {
+      request.signal?.throwIfAborted()
+      if (request.desktopEvidence) throw new ProviderRequestError(0, 'Could not reach the chat provider.')
       const detail = error instanceof Error ? error.message : String(error)
       throw new ProviderRequestError(0, `Could not reach the provider (${detail})`)
     }
@@ -212,7 +223,8 @@ export async function openAIChatCompletion(
     return toolCalls && toolCalls.length > 0 ? { text, toolCalls, ...measured } : { text, ...measured }
   }
   catch (error) {
-    timing('failed', stage === 'stream' ? 'stream-error' : error instanceof ProviderRequestError
+    timing('failed', stage === 'fetch' && request.signal?.aborted ? 'fetch-error'
+      : stage === 'stream' ? 'stream-error' : error instanceof ProviderRequestError
       ? error.status === 0 ? 'fetch-error' : 'http-error'
       : stage === 'response-json' ? 'response-json-error' : stage === 'response-shape' ? 'response-shape-error' : 'provider-error')
     throw error
@@ -337,6 +349,7 @@ function describeFailure(status: number, body: string): string {
 export function createOpenAICompatibleProvider(options: OpenAICompatibleProviderOptions): ChatProvider {
   return {
     id: 'openai-compatible',
+    ...(options.supportsImages && { supportsImages: true }),
     async complete(request: ChatCompletionRequest): Promise<ChatCompletionResult> {
       return openAIChatCompletion(options, request)
     },

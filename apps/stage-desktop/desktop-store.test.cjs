@@ -4,7 +4,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { test } = require('node:test')
 
-function fixture() {
+function fixture(onConfigSaved) {
   const file = path.join('user-data', 'aisling-store.json'), files = new Map(), handlers = new Map()
   let failWrite = false, failRead = false
   const module = { exports: {} }
@@ -26,7 +26,7 @@ function fixture() {
         unlinkSync: target => { files.delete(target) },
       } : require(name),
   })
-  module.exports.registerStorageIpc(event => event.trusted)
+  module.exports.registerStorageIpc(event => event.trusted, onConfigSaved)
   return { files, file, handlers, api:module.exports,setFailWrite: value => { failWrite = value }, setFailRead: value => { failRead = value },
     invoke(channel, ...args) { return this.invokeFrom(true, channel, ...args) },
     invokeFrom(trusted, channel, ...args) {
@@ -38,6 +38,13 @@ function fixture() {
       return response
     } }
 }
+
+test('acknowledges the committed configuration even when its post-write notification fails', () => {
+  const f = fixture(() => { throw new Error('synthetic notification failure') })
+  const config = '{"desktopAwareness":{"enabled":true}}'
+  assert.equal(f.invoke('aisling:storage:set', 'aisling.config.v1', config), true)
+  assert.equal(f.invoke('aisling:storage:get', 'aisling.config.v1'), config)
+})
 
 test('source deletion prunes archived candidates and generated text while retaining unrelated origins',()=>{
   const f=fixture(), file=path.join('user-data','aisling-reflections.v1.json')

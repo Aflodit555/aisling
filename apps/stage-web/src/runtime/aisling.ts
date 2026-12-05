@@ -6,7 +6,6 @@ import {
   type ConversationMessage,
   type ChatProvider,
   type Tool,
-  type Stimulus,
   type ChatRuntimeDiagnostic,
 } from '@aisling/core'
 
@@ -37,7 +36,12 @@ export function createAislingRuntime(deps: {
   getTools: () => readonly Tool[]
   /** Seed conversation context (restored history). */
   history?: ConversationMessage[]
-  getSituationContext?: (stimulus: Stimulus, turnId?: string) => string | undefined
+  getSituationContext?: import('@aisling/core').CharacterRuntimeOptions['getSituationContext']
+  getDesktopChatSignal?: import('@aisling/core').CharacterRuntimeOptions['getDesktopChatSignal']
+  getDesktopMemorySignal?: import('@aisling/core').CharacterRuntimeOptions['getDesktopMemorySignal']
+  answerActivityObservation?: import('@aisling/core').CharacterRuntimeOptions['answerActivityObservation']
+  isEnvironmentQuestion?: import('@aisling/core').CharacterRuntimeOptions['isEnvironmentQuestion']
+  onSituationFetch?: () => void
   getRecallEvidence?: import('@aisling/core').CharacterRuntimeOptions['getRecallEvidence']
   getNoteContext?: import('@aisling/core').CharacterRuntimeOptions['getNoteContext']
   getUserTextEnableThinking?: import('@aisling/core').CharacterRuntimeOptions['getUserTextEnableThinking']
@@ -49,6 +53,11 @@ export function createAislingRuntime(deps: {
     getTools: deps.getTools,
     history: deps.history,
     getSituationContext: deps.getSituationContext,
+    getDesktopChatSignal: deps.getDesktopChatSignal,
+    getDesktopMemorySignal: deps.getDesktopMemorySignal,
+    onSituationFetch: deps.onSituationFetch,
+    answerActivityObservation: deps.answerActivityObservation,
+    isEnvironmentQuestion: deps.isEnvironmentQuestion,
     getRecallEvidence: deps.getRecallEvidence,
     getNoteContext: deps.getNoteContext,
     getUserTextEnableThinking: deps.getUserTextEnableThinking,

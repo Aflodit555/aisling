@@ -1,13 +1,40 @@
 import {
   createDefaultPlatformConfig,
   type ConfigStore,
+  type DesktopAwarenessConfig,
   type PlatformConfig,
 } from '@aisling/core'
 
+import policy from '../../../stage-desktop/desktop-awareness-policy.json'
+import { desktopChatRecipient } from '../runtime/provider-factory'
 import type { PersistentStorage } from '../storage/desktop-storage'
 
 const KEY = 'aisling.config.v1'
 const LEGACY_CONSCIOUSNESS_KEY = 'aisling.consciousness.config.v1'
+export const DESKTOP_CONSENT_VERSION = policy.version
+
+export function hasDesktopConsent(awareness: DesktopAwarenessConfig, recipient: string | undefined): boolean {
+  const consent = awareness.consent
+  return consent?.agreed === true && consent.version === DESKTOP_CONSENT_VERSION
+    && Number.isSafeInteger(consent.acceptedAt) && consent.acceptedAt > 0 && consent.acceptedAt <= Date.now()
+    && consent.recipient === (recipient ?? '')
+}
+
+export function desktopAwarenessConfig(awareness: DesktopAwarenessConfig, recipient: string | undefined): DesktopAwarenessConfig {
+  const consent = hasDesktopConsent(awareness, recipient) ? awareness.consent : undefined
+  return {
+    enabled: !!consent && awareness.enabled === true,
+    cooldownSeconds: Number.isFinite(awareness.cooldownSeconds)
+      ? Math.max(10, Math.min(300, Math.round(awareness.cooldownSeconds / 5) * 5)) : 30,
+    jevApiKey: typeof awareness.jevApiKey === 'string' ? awareness.jevApiKey : '',
+    ...(consent && { consent: { agreed: true, version: consent.version, acceptedAt: consent.acceptedAt, recipient: consent.recipient } }),
+  }
+}
+
+export function desktopAwarenessWithPolicy(awareness: DesktopAwarenessConfig, recipient: string | undefined): DesktopAwarenessConfig {
+  const config = desktopAwarenessConfig(awareness, recipient)
+  return config.consent ? { ...config, ...policy.defaults, desktopChatEnabled: !!recipient, desktopChatRecipient: recipient } : config
+}
 
 /**
  * localStorage-backed `ConfigStore` for the unified platform config. All module
@@ -24,8 +51,9 @@ export function createLocalStorageConfigStore(storage: PersistentStorage = windo
         const raw = storage.getItem(KEY)
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<PlatformConfig>
-          // One-time consent migration; no old event-history state survives P1.
-          const oldAwareness = parsed.desktopAwareness as (Partial<PlatformConfig['desktopAwareness']> & { eventHistoryEnabled?: unknown }) | undefined
+          const consciousness = { ...defaults.consciousness, ...parsed.consciousness, providerType: 'openai-compatible' as const }
+          const desktopAwareness = desktopAwarenessConfig(
+            { ...defaults.desktopAwareness, ...parsed.desktopAwareness }, desktopChatRecipient(consciousness))
           const storedSpeech = parsed.speech as Partial<PlatformConfig['speech']> | undefined
           // v0.1.6 had only HTTP TTS and no transport field. Preserve that
           // behavior for existing users while new configurations default to WS.
@@ -37,17 +65,8 @@ export function createLocalStorageConfigStore(storage: PersistentStorage = windo
           }
           const memoryEnabled = parsed.memory?.enabled === undefined ? defaults.memory.enabled : parsed.memory.enabled === true
           const config = {
-            consciousness: { ...defaults.consciousness, ...parsed.consciousness, providerType: 'openai-compatible' as const },
-            desktopAwareness: {
-              enabled: parsed.desktopAwareness?.enabled ?? defaults.desktopAwareness.enabled,
-              cooldownSeconds: parsed.desktopAwareness?.cooldownSeconds ?? defaults.desktopAwareness.cooldownSeconds,
-              jevApiKey: typeof parsed.desktopAwareness?.jevApiKey === 'string'
-                ? parsed.desktopAwareness.jevApiKey
-                : defaults.desktopAwareness.jevApiKey,
-              replyHistoryEnabled: oldAwareness?.replyHistoryEnabled === true
-                || (oldAwareness?.replyHistoryEnabled === undefined && oldAwareness?.eventHistoryEnabled === true),
-              ...(oldAwareness?.situationEnabled === true ? { situationEnabled: true } : {}),
-            },
+            consciousness,
+            desktopAwareness,
             speech: { ...defaults.speech, ...parsed.speech, enabled: storedSpeech?.enabled ?? (storedSpeech?.providerType !== undefined && storedSpeech.providerType !== 'none'), transport: migratedTransport },
             vision: { ...defaults.vision, ...parsed.vision, enabled: parsed.vision?.enabled ?? (parsed.vision?.providerType !== undefined && parsed.vision.providerType !== 'none') },
             webSearch,
@@ -69,7 +88,7 @@ export function createLocalStorageConfigStore(storage: PersistentStorage = windo
             || (parsed.memory?.formationEnabled === true && !memoryEnabled)
             || parsed.speech?.enabled === undefined || parsed.vision?.enabled === undefined || parsed.webSearch?.enabled === undefined
             || parsed.consciousness?.providerType !== 'openai-compatible'
-            || Object.keys(parsed.desktopAwareness ?? {}).some(key => !['enabled', 'cooldownSeconds', 'jevApiKey', 'replyHistoryEnabled', 'situationEnabled'].includes(key))
+            || JSON.stringify(parsed.desktopAwareness) !== JSON.stringify(desktopAwareness)
             || (parsed.webSearch && (parsed.webSearch.providerType !== webSearch.providerType || Object.keys(parsed.webSearch).some(key => key !== 'providerType' && key !== 'enabled'))))
             storage.setItem(KEY, JSON.stringify(config))
           return config
@@ -89,7 +108,9 @@ export function createLocalStorageConfigStore(storage: PersistentStorage = windo
       }
     },
     async set(config) {
-      storage.setItem(KEY, JSON.stringify(config))
+      const stored = { ...config, desktopAwareness: desktopAwarenessConfig(config.desktopAwareness, desktopChatRecipient(config.consciousness)) }
+      if ((storage.setItem(KEY, JSON.stringify(stored)) as unknown) === false)
+        throw new Error('Configuration storage write failed')
     },
   }
 }

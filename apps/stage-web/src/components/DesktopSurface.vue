@@ -194,7 +194,9 @@ onUnmounted(() => {
       />
     </div>
     <div data-desktop-hit class="character-hit" @pointerdown="onCharacterDown" @pointermove="onCharacterMove" @pointerup="stopDrag" @pointercancel="stopDrag" @lostpointercapture="stopDrag" @click="onCharacterClick" />
-    <SpeechBubble ref="speechBubble" :style="bubbleStyle" :text="bubble" :pending="stage.sending || stage.visionProcessing" :searching="stage.searching" :speaking="phase === 'buffering' || speaking" />
+    <SpeechBubble ref="speechBubble" :style="bubbleStyle"
+      :text="bubble || t(stage.environmentStatus)"
+      :pending="stage.sending || stage.visionProcessing" :searching="stage.searching" :speaking="phase === 'buffering' || speaking" />
     <form v-if="inputVisible" data-desktop-hit class="desktop-composer" :style="composerStyle" @submit.prevent="submit">
       <input v-model="draft" :aria-label="t('Message Aisling')" :placeholder="t('Say something…')" @keydown.esc="inputVisible = false">
       <button type="submit" :disabled="!canSubmit" :aria-label="t('Send message')"><Icon name="send" :size="16" /></button>

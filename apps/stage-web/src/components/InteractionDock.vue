@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../i18n'
 import type { ImageInput } from '@aisling/core'
-import { ref } from 'vue'
+import { onScopeDispose, ref, watch } from 'vue'
 
 import type { ConversationSession } from '../conversation/conversation-store'
 import type { SelectedImage } from '../image/file'
@@ -18,6 +18,8 @@ import MessageList from './MessageList.vue'
 defineProps<{
   messages: DisplayMessage[]
   sending: boolean
+  environmentPending?: boolean
+  environmentStatus?: string
   sessions: ConversationSession[]
   activeSessionId: string
 }>()
@@ -28,9 +30,14 @@ const emit = defineEmits<{
   (event: 'select-session', id: string): void
   (event: 'new-conversation'): void
   (event: 'delete-session', id: string): void
+  (event: 'cancel-environment'): void
 }>()
 
 const selectedImage = ref<SelectedImage>()
+watch(selectedImage, (next, previous) => {
+  if (previous && previous !== next) URL.revokeObjectURL(previous.previewUrl)
+}, { flush: 'sync' })
+onScopeDispose(() => { if (selectedImage.value) URL.revokeObjectURL(selectedImage.value.previewUrl) })
 
 function onSend(text: string): void {
   if (recognizeInteractionPreference(text)) {
@@ -58,6 +65,7 @@ function onSend(text: string): void {
 
     <MessageList :messages="messages" />
 
+    <p v-if="environmentStatus" class="reply-status" role="status">{{ t(environmentStatus) }}</p>
     <div class="input-row">
       <ImageInputButton
         :image="selectedImage"
@@ -69,6 +77,10 @@ function onSend(text: string): void {
         <Icon name="plus" />
       </button>
       <Composer :disabled="sending" @send="onSend" />
+      <button v-if="environmentPending" type="button" class="icon-btn" :title="t('Cancel desktop request')"
+        :aria-label="t('Cancel desktop request')" @click="emit('cancel-environment')">
+        <Icon name="close" />
+      </button>
     </div>
   </aside>
 </template>
@@ -76,4 +88,5 @@ function onSend(text: string): void {
 <style scoped>
 .dock { display: flex; flex-direction: column; flex: none; gap: .75rem; width: clamp(392px, 45vw, 500px); min-width: 0; min-height: 0; overflow: hidden; padding: 0 1.5rem 1.5rem }
 .input-row { display: flex; align-items: flex-end; gap: .5rem }
+.reply-status { margin: 0; color: var(--muted); font-size: .875rem }
 </style>

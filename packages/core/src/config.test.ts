@@ -7,7 +7,7 @@ describe('config store', () => {
     const store = createMemoryConfigStore()
     expect(await store.get()).toEqual(createDefaultPlatformConfig())
     expect((await store.get()).memory).toEqual({ enabled: true, formationEnabled: false })
-    expect((await store.get()).desktopAwareness).toEqual({ enabled: false, cooldownSeconds: 30, jevApiKey: '', replyHistoryEnabled: false })
+    expect((await store.get()).desktopAwareness).toEqual({ enabled: false, cooldownSeconds: 30, jevApiKey: '' })
   })
 
   it('persists a full platform config', async () => {

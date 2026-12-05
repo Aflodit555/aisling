@@ -5,6 +5,7 @@ import { computed, reactive, ref, watch } from 'vue'
 
 import { useSaveFlash } from '../../composables/use-save-flash'
 import { useSettingsStore } from '../../stores/settings'
+import { supportsChatImages } from '../../runtime/provider-factory'
 
 const settings = useSettingsStore()
 const { saved, flashSaved } = useSaveFlash()
@@ -12,9 +13,13 @@ const error = ref('')
 
 const draft = reactive<ConsciousnessConfig>({ ...settings.config.consciousness })
 const dirty = computed(() => JSON.stringify(draft) !== JSON.stringify(settings.config.consciousness))
+const imageInput = computed({ get: () => supportsChatImages(draft), set: (enabled: boolean) => {
+  draft.imageInput = { baseUrl: draft.baseUrl.trim(), model: draft.model.trim(), enabled }
+} })
 
 watch(() => settings.config.consciousness, (next) => {
   Object.assign(draft, next)
+  draft.imageInput = next.imageInput
 })
 
 async function save(): Promise<void> {
@@ -43,6 +48,11 @@ async function save(): Promise<void> {
     </label>
 
     <label class="field" style="--i: 3">
+      <span class="label">{{ t('Accepts image input') }}</span>
+      <input v-model="imageInput" type="checkbox" />
+    </label>
+
+    <label class="field" style="--i: 4">
       <span class="label">{{ t('Temperature') }}: {{ draft.temperature.toFixed(1) }}</span>
       <input v-model.number="draft.temperature" type="range" min="0" max="2" step="0.1" />
     </label>

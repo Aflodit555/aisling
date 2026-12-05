@@ -13,6 +13,15 @@ const assemble = (history: ConversationMessage[], historyTokenBudget = HISTORY_T
   prefix: [{ role: 'system', content: 'persona' }], suffix: [{ role: 'user', content: 'current question' }], history, historyTokenBudget })
 
 describe('bounded conversation context', () => {
+  it('preserves background delivery attribution without persisting window identity internals', () => {
+    const basis = createAutonomousContext({ id: 'event', objectId: 'object', source: 'foreground', background: true,
+      change: 'content-changed', target: { app: 'fixture', title: 'Board', text: 'Room 6' },
+      snapshot: { capturedAt: 1000, targetHwnd: '542', sequence: 2, sourceStamp: 'private-generation', geometry: '96:800:600' } }, 2000)
+    expect(normalizeAutonomousContext(basis)?.source).toBe('background')
+    const context = assemble([{ role: 'assistant', content: 'The room changed.', autonomousContext: basis, activityDerived: true }])
+    expect(context.messages[1]?.content).toContain('"source":"background"')
+    expect(JSON.stringify(context.messages)).not.toContain('private-generation')
+  })
   it('keeps timestamped messages in source order without sending persistence fields to providers', () => {
     const history: ConversationMessage[] = [
       { role: 'user', content: '我计划购买手碟。', createdAt: 2000 },

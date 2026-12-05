@@ -72,7 +72,7 @@ desktop.startDesktop = async options => {
     clearTimeout(timeout); app.quit()
     return win
   } catch (error) {
-    if (mode === 'lock' && /exclusive profile/.test(error.message)) console.log('p2-smoke:lock-blocked')
+    if (mode === 'lock' && error.message === 'The Aisling Profile is already in use by another instance.') console.log('p2-smoke:lock-blocked')
     else if (mode === 'invalid' && /unified|database|formation-jobs|erase-journal|authority/i.test(error.message)) console.log('p2-smoke:invalid-blocked')
     else { failed = true; console.error(error); process.exitCode = 1 }
     clearTimeout(timeout)

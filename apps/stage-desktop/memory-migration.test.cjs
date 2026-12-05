@@ -425,7 +425,7 @@ test('real Vite and Electron use the same authority, review, Recall, erasure and
     fs.mkdirSync(fixtureRoot, { recursive: true })
     const profile = fs.realpathSync(fs.mkdtempSync(path.join(fixtureRoot, 'vite-')))
     fs.writeFileSync(path.join(profile, '.note-formation-test'), 'aisling-note-formation-p1-fixture\n')
-    const result = await launch(electron, [path.join(__dirname, 'note-formation-smoke.cjs'), 'dev', profile], {
+    const result = await launch(electron, [path.join(__dirname, 'note-formation-smoke.cjs'), 'dev', profile, resources], {
       windowsHide: true, timeout: 80_000,
       env: { ...cleanEnv(), AISLING_STAGE_URL: 'http://127.0.0.1:5174/settings/memory', AISLING_DEV_PROFILE: profile },
     }).catch(error => { throw new Error(error.stdout + '\n' + error.stderr, { cause: error }) })

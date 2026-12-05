@@ -58,10 +58,15 @@ Core/Web Mock 和串行原生/Electron 回归覆盖开关、审核、P1 恢复�
 
 ```powershell
 pnpm test
-$env:AISLING_MEMORY_DB_P0_TEST_RESOURCES = (Resolve-Path .local/memory-database).Path
-& .local/memory-database/runtime/node.exe --test --test-concurrency=1 'apps/stage-desktop/*.test.cjs' 'scripts/*.test.cjs'
-pnpm typecheck
 pnpm build
+pnpm test:desktop
+pnpm typecheck
 ```
+
+首次运行原生回归需要先按本仓库的 Windows Worker 准备流程生成 `.local/memory-database`。`pnpm test:desktop` 每次使用独立的 Worker 副本，执行结束后清理副本。更新锁只在校验和复制准备资源时持有。测试使用自己创建的合成 Profile 和数据库，验证证据仍写在忽略的 `artifacts/` 中。
+
+可用 `pnpm test:desktop 'scripts/*.test.cjs'` 单独运行历史测试，也可与完整 Desktop 回归同时运行。完整回归内部按文件顺序执行，避免固定端口 `5174` 的 Electron 用例冲突。独立历史测试不使用该端口。
+
+v0.4.0 整合验证复核了两项基线问题。Recall 超出检索预算会返回空证据，Provider 测试现在分别验证正常检索、预算耗尽和没有匹配。Desktop 并发失败来自共用的 Worker 安装目录更新锁。使用隔离副本后，完整 Desktop 回归的 182 项和同时执行的独立历史回归的 10 项均通过。
 
 本轮实际结果与发布前事项见 [Memory 产品化审计](memory-productization-audit.md)。

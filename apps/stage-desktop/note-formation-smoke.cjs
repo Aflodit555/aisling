@@ -35,7 +35,7 @@ async function until(predicate, description) {
 ;(async () => {
   let service
   const embeddingCalls = []
-  const fixture = dev ? {} : phase === 'default' ? undefined : noteFormationFixture(app, resources)
+  const fixture = dev ? { resources } : phase === 'default' ? undefined : noteFormationFixture(app, resources)
   let confirmation = 1, dialogs = 0
   if (fixture) dialog.showMessageBox = async () => { dialogs++; return { response: confirmation } }
   if (dev) {
@@ -44,9 +44,9 @@ async function until(predicate, description) {
   }
   // Client-route transitions need animation frames, which hidden windows may suspend.
   const win = await startDesktop({ show: false, diagnostics: false, stageUrl: dev ? undefined : 'aisling://stage/',
-    noteOnlyForNewProfiles: phase !== 'default', noteV2: fixture && { ...fixture, onService: value => { service = value },
+    noteOnlyForNewProfiles: phase !== 'default', noteV2: fixture ? { ...fixture, onService: value => { service = value },
       ...(phase === 'associative' && { embeddingConfig: () => ({modelId:'mock/embedding',model:'mock',apiKey:'synthetic',endpoint:'https://mock.invalid'}),
-        embeddingRequest: async (_config,texts,type) => { embeddingCalls.push(type); return texts.map(()=>[1,...Array(1023).fill(0)]) } }) } })
+        embeddingRequest: async (_config,texts,type) => { embeddingCalls.push(type); return texts.map(()=>[1,...Array(1023).fill(0)]) } }) } : { resources } })
   const web = win.contentView.children[0].webContents
   // Hidden windows can suspend animation frames; drive only this fixture's route transitions with timers.
   await web.insertCSS('* { animation-duration: 0s !important; transition-duration: 0s !important; }')

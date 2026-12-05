@@ -161,7 +161,7 @@ test('native graph and P1 history survive; archived Reflection participates in s
   assert.equal(fs.readFileSync(path.join(args.source, 'note-formation-jobs.v1.json'), 'utf8'), fs.readFileSync(path.join(args.target, 'note-formation-jobs.v1.json'), 'utf8'))
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(AISLING_|ELECTRON_RUN_AS_NODE$|TYPESAFE_API_KEY$)/i.test(name)))
   const launch = require('node:util').promisify(require('node:child_process').execFile)
-  const smoke = mode => launch(require('electron'), [path.join(__dirname, 'desktop-profile-smoke.cjs'), args.legacy, mode],
+  const smoke = mode => launch(require('electron'), [path.join(__dirname, 'desktop-profile-smoke.cjs'), args.legacy, mode, resources],
     { env, windowsHide: true, timeout: 60000 }).then(result => {
     assert.match(result.stdout, /p2-smoke:/, result.stdout + result.stderr)
     assert.doesNotMatch(result.stderr, /startup failed/, result.stderr)
@@ -188,7 +188,7 @@ test('native graph and P1 history survive; archived Reflection participates in s
   fs.renameSync(file, saved)
   for (const corrupt of [false, true]) {
     if (corrupt) fs.writeFileSync(file, 'invalid native database')
-    const invalid = await launch(require('electron'), [path.join(__dirname, 'desktop-profile-smoke.cjs'), args.legacy, 'invalid'],
+    const invalid = await launch(require('electron'), [path.join(__dirname, 'desktop-profile-smoke.cjs'), args.legacy, 'invalid', resources],
       { env, windowsHide: true, timeout: 60000 })
     assert.match(invalid.stdout, /p2-smoke:invalid-blocked/)
     if (corrupt) { assert.equal(fs.readFileSync(file, 'utf8'), 'invalid native database'); fs.unlinkSync(file) }

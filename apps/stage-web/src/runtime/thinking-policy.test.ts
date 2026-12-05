@@ -35,8 +35,13 @@ it('sends false for both stream and complete while preserving Memory, context, m
     { role: 'user' as const, content: '纠正：柚灯项目还没发布，仍在试验；你只是猜测，未替我们执行发布。' },
   ] }]
   const query = '柚灯项目的 SVG 功能、发布纠正和代码测试分别归谁？'
-  const recall = retrieveRecall(sessions, 'active', query)
-  const projected = recallForModel(recall.evidence!)
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+  let recall
+  try { recall = retrieveRecall(sessions, 'active', query) }
+  finally { clock.mockRestore() }
+  expect(recall.records).toBe(3)
+  if (recall.evidence === undefined) throw new Error('Expected Recall evidence from the synthetic history')
+  const projected = recallForModel(recall.evidence)
   const bodies: Array<Record<string, unknown> & { messages: Array<{ content: string }> }> = []
   const provider = createOpenAICompatibleProvider({ ...config, fetchImpl: async (_url, init) => {
     const body = JSON.parse(String(init?.body))

@@ -90,8 +90,7 @@ UI 验证使用隔离 profile 和模拟 Bridge；真实 Worker/服务控制另�
 可复现主要检查：
 
 ```powershell
-$env:AISLING_MEMORY_DB_P0_TEST_RESOURCES = (Resolve-Path .local/memory-database).Path
-node --test --test-concurrency=1 apps/stage-desktop/obsidian-control.test.cjs apps/stage-desktop/obsidian-mirror.test.cjs apps/stage-desktop/memory-database.test.cjs apps/stage-desktop/note-v2-lifecycle.test.cjs apps/stage-desktop/desktop-diagnostics.test.cjs
+pnpm test:desktop apps/stage-desktop/obsidian-control.test.cjs apps/stage-desktop/obsidian-mirror.test.cjs apps/stage-desktop/memory-database.test.cjs apps/stage-desktop/note-v2-lifecycle.test.cjs apps/stage-desktop/desktop-diagnostics.test.cjs
 pnpm test
 pnpm typecheck
 pnpm build

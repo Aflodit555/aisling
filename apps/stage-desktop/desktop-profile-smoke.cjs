@@ -3,7 +3,7 @@ const { app, dialog, session } = require('electron')
 const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict')
 const { promisify } = require('node:util')
 const { execFile } = require('node:child_process')
-const [base, mode = 'read'] = process.argv.slice(2)
+const [base, mode = 'read', resources] = process.argv.slice(2)
 const allowed = path.resolve(__dirname, '../../artifacts/memory-v0.4.0-p2')
 const p4b = path.resolve(__dirname, '../../artifacts/memory-v0.4.0-p4b')
 assert(path.resolve(base).startsWith(allowed + path.sep) || path.resolve(base).startsWith(p4b + path.sep)
@@ -38,7 +38,7 @@ const desktop = require('./desktop-app.cjs'), start = desktop.startDesktop
 desktop.startDesktop = async options => {
   let service
   try {
-    const win = await start({ ...options, show: false, noteV2: { onService: value => { service = value } } })
+    const win = await start({ ...options, show: false, noteV2: { resources, onService: value => { service = value } } })
     assert(!['lock', 'invalid'].includes(mode), 'Invalid/second instance unexpectedly opened')
     assert.equal(app.getPath('userData'), expected)
     assert.equal(app.getPath('sessionData'), expected)
@@ -60,7 +60,7 @@ desktop.startDesktop = async options => {
     if (mode === 'concurrent') {
       const env = { ...process.env }; delete env.AISLING_DEV_PROFILE
       env.AISLING_STAGE_URL = ''; env.AISLING_DEV = ''
-      const child = await promisify(execFile)(process.execPath, [__filename, base, 'lock'], { env, windowsHide: true, timeout: 25000 })
+      const child = await promisify(execFile)(process.execPath, [__filename, base, 'lock', ...(resources ? [resources] : [])], { env, windowsHide: true, timeout: 25000 })
       assert.match(child.stdout, /p2-smoke:lock-blocked/)
     }
     const status = await service.mirrorStatus()

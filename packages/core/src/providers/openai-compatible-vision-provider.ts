@@ -23,7 +23,7 @@ function toBase64(data: ArrayBuffer): string {
   return btoa(binary)
 }
 
-function toDataUrl(image: ImageInput): string {
+export function imageDataUrl(image: ImageInput): string {
   return `data:${image.mimeType};base64,${toBase64(image.data)}`
 }
 
@@ -38,10 +38,16 @@ export function createOpenAICompatibleVisionProvider(
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
 
   async function analyze(request: VisionRequest): Promise<VisualObservation> {
+    if (request.image.data.byteLength < 1 || request.image.data.byteLength > 10 * 1024 * 1024
+      || !['image/png', 'image/jpeg', 'image/webp'].includes(request.image.mimeType))
+      throw new Error('Unsupported vision image')
+    request.signal?.throwIfAborted()
     let response: Response
     try {
       response = await fetchImpl(endpoint(options.baseUrl), {
         method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.any([AbortSignal.timeout(20_000), ...(request.signal ? [request.signal] : [])]),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${options.apiKey}`,
@@ -52,7 +58,7 @@ export function createOpenAICompatibleVisionProvider(
             role: 'user',
             content: [
               { type: 'text', text: request.prompt ?? 'Describe this image concisely, focusing on what is visible.' },
-              { type: 'image_url', image_url: { url: toDataUrl(request.image) } },
+              { type: 'image_url', image_url: { url: imageDataUrl(request.image) } },
             ],
           }],
           stream: false,

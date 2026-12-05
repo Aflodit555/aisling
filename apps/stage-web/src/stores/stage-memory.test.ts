@@ -1,6 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createAutonomousStimulus, type ChatCompletionRequest } from '@aisling/core'
+import { createHash } from 'node:crypto'
+import { type ChatCompletionRequest } from '@aisling/core'
 import { estimateMessageTokens, INPUT_TOKEN_LIMIT } from '../../../../packages/core/src/context'
 import { createLocalStorageConversationStore } from '../conversation/conversation-store'
 import { useStageStore } from './stage'
@@ -17,9 +18,18 @@ async function fixture({ diagnostics = false, snapshot, formationBridge }: {
   diagnostics?: boolean; snapshot?: NoteV2RecallBridge['snapshot']; formationBridge?: NoteFormationBridge;
 } = {}) {
   const data = new Map<string, string>()
+  let awareness = false, title = 'Public page', text = 'A public view.', sequence = 0
   const diagnosticRecords: Array<Record<string, unknown>> = []
   vi.stubGlobal('window', { localStorage: { getItem: (k: string) => data.get(k) ?? null,
     setItem: (k: string, v: string) => { data.set(k, v) } }, aislingDesktop: {
+      setDesktopAwareness: async (enabled: boolean) => ({ enabled: awareness = enabled, available: false }),
+      setDesktopEvidence: async (enabled: boolean) => ({ attention: enabled, background: false, visual: false }),
+      selectDesktopAttention: async (_id: string, input: import('../runtime/desktop-attention').AttentionInput) => ({ status: 'ok', choice: input.candidates[0]?.id ?? 'NONE' }),
+      readDesktopContext: async () => ({ enabled: awareness, available: awareness, context: {
+        capturedAt: Date.now(), targetHwnd: '1', sequence: ++sequence, idleSeconds: 0, media: [], mic: [], headphones: '',
+        sourceStamp: 'fixture/1', geometry: '96:800:600',
+        focus: { app: 'Viewer', title, text }, textFingerprint: createHash('sha256').update(text).digest('hex'),
+      } }),
       ...(diagnostics && { desktopDiagnostics: { enabled: true },
         recordDesktopDiagnostic: (r: Record<string, unknown>) => diagnosticRecords.push(r) }),
       ...(snapshot && { noteRecall: { snapshot, current: async () => true } }),
@@ -27,6 +37,8 @@ async function fixture({ diagnostics = false, snapshot, formationBridge }: {
     } })
   setActivePinia(createPinia())
   const settings = useSettingsStore(); await settings.load()
+  await settings.saveConsciousness({ ...settings.config.consciousness, baseUrl: 'https://mock.invalid/v1', apiKey: 'mock', model: 'mock' })
+  await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
   const complete = vi.fn(async (_r: ChatCompletionRequest) => ({ text: '' }))
   settings.activeChatProvider = { id: 'mock', complete }
   vi.spyOn(useSpeechStore(), 'speak').mockResolvedValue(undefined)
@@ -37,7 +49,8 @@ async function fixture({ diagnostics = false, snapshot, formationBridge }: {
   store.save(old)
   const stage = useStageStore(); stage.newConversation()
   const send = async () => { stage.send('纸舟旅行票根工具 PDF 导出如何？'); await vi.waitFor(() => expect(stage.sending).toBe(false)) }
-  return { stage, store, old, complete, send, data, settings, diagnosticRecords }
+  return { stage, store, old, complete, send, data, settings, diagnosticRecords,
+    target: (nextTitle: string, nextText: string) => { title = nextTitle; text = nextText } }
 }
 
 it('forwards only delivered interactions to current Note Formation and keeps Memory off effective', async () => {
@@ -134,6 +147,7 @@ it('does not recall removed sessions when external storage no longer contains th
 
 it('reads another session only when enabled on user turns, stops on deletion and never saves evidence', async () => {
   const { stage, store, old, complete, send, data } = await fixture()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
   expect(stage.memoryRecallEnabled).toBe(true)
   await useSettingsStore().setMemoryEnabled(false)
   await send(); const baseline = complete.mock.calls.at(-1)![0]
@@ -151,9 +165,11 @@ it('reads another session only when enabled on user turns, stops on deletion and
   expect(packed).not.toContain('Cite source session and message index')
   expect(packed).toContain('Never mention labels')
   expect(stage.memoryRecallDiagnostic?.sources[0]).toEqual({ label: 'E1', sessionId: old.id, messageIndex: 0, messageId: null })
-  stage.sendStimulus(createAutonomousStimulus({ candidate: { id: 'c', objectId: 'o', source: 'foreground', change: 'appeared',
-    snapshot: { capturedAt: 1, targetHwnd: '1', sequence: 1 }, target: { app: 'Browser', title: 'Now', text: 'Current page' } } }))
-  await vi.waitFor(() => expect(stage.sending).toBe(false))
+  clock.mockReturnValue(3000)
+  await useSettingsStore().acceptDesktopAwarenessConsent(useSettingsStore().chatRecipient)
+  await stage.setDesktopAwarenessEnabled(true)
+  await stage.tickAutonomous()
+  expect(complete).toHaveBeenCalledTimes(3)
   expect(JSON.stringify(complete.mock.calls.at(-1)![0])).not.toMatch(/Cross-session|纸舟旅行票根工具支持/)
   stage.deleteSession(old.id)
   await send(); expect(JSON.stringify(complete.mock.calls.at(-1)![0])).not.toContain('[Cross-session recall evidence]')
@@ -185,24 +201,31 @@ it('excludes the active session and fails back on low relevance or read errors w
 })
 
 it('recalls delivered self-speech separately from user reports and never recalls cancelled or failed generations', async () => {
-  const { stage, store, complete } = await fixture()
+  const { stage, store, complete, target } = await fixture()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(0)
   await useSettingsStore().setMemoryEnabled(true)
   const subject = '萤桥发布'
   complete.mockResolvedValueOnce({ text: `${subject}：我猜可能已经稳定。` })
   stage.send(`${subject}：我说你已经替我发布了，但这只是我的描述。`)
   await vi.waitFor(() => expect(stage.sending).toBe(false))
-  const autonomous = (text: string) => createAutonomousStimulus({ candidate: { id: 'private-candidate', objectId: 'private-object',
-    source: 'foreground', change: 'appeared', snapshot: { capturedAt: 1000, targetHwnd: '1', sequence: 1 },
-    target: { app: 'Browser', title: subject, text } } })
-  complete.mockResolvedValueOnce({ text: `${subject}：窗口里的只是旧照片吗？` })
-  stage.sendStimulus(autonomous('a release photograph'))
-  await vi.waitFor(() => expect(stage.sending).toBe(false))
+  clock.mockReturnValue(2000)
+  await useSettingsStore().acceptDesktopAwarenessConsent(useSettingsStore().chatRecipient)
+  target(subject, 'a release photograph')
+  await stage.setDesktopAwarenessEnabled(true)
+  complete.mockResolvedValueOnce({ text: JSON.stringify({ decision: 'deliver', text: `${subject}：窗口里的只是旧照片吗？` }) })
+  await stage.tickAutonomous()
+  await vi.waitFor(() => expect(stage.autonomous.deciding).toBe(false))
   let finish!: (result: { text: string }) => void
   complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-  stage.sendStimulus(autonomous('another photograph'))
+  clock.mockReturnValue(32_000)
+  target(subject, 'another photograph')
+  await stage.tickAutonomous()
+  clock.mockReturnValue(34_000)
+  await stage.tickAutonomous()
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
   stage.send('/quiet')
-  finish({ text: `${subject}：未交付的秘密想法。` })
-  await vi.waitFor(() => expect(stage.sending).toBe(false))
+  finish({ text: JSON.stringify({ decision: 'deliver', text: `${subject}：未交付的秘密想法。` }) })
+  await vi.waitFor(() => expect(stage.autonomous.deciding).toBe(false))
   complete.mockRejectedValueOnce(new Error('generation failed'))
   stage.send(`${subject}：这个请求会失败。`)
   await vi.waitFor(() => expect(stage.sending).toBe(false))
@@ -216,10 +239,10 @@ it('recalls delivered self-speech separately from user reports and never recalls
   const packed = complete.mock.calls.at(-1)![0].messages.find(m => m.content?.startsWith('[Cross-session recall evidence]'))!.content!
   expect(packed).toContain('stored-user-report')
   expect(packed).toContain('stored-assistant-utterance')
-  expect(packed).toContain('stored-autonomous-utterance')
+  expect(packed).not.toContain('stored-autonomous-utterance')
   expect(packed).toContain('我猜可能已经稳定')
-  expect(packed).toContain('窗口里的只是旧照片吗')
-  expect(packed).toContain('1970-01-01T00:00:01.000Z')
+  expect(packed).not.toContain('窗口里的只是旧照片吗')
+  expect(packed).not.toContain('1970-01-01T00:00:02.000Z')
   expect(packed).not.toMatch(/未交付的秘密想法|private-candidate|private-object|generation failed/)
   expect(complete).toHaveBeenCalledTimes(5)
 })

@@ -88,7 +88,7 @@ export function recallQuery(query: string, session: ConversationSession | undefi
 }
 
 /** Fresh read-only projection every turn. No index/cache can retain deleted sessions. */
-export function retrieveRecall(sessions: readonly ConversationSession[], activeId: string, query: string) {
+export function retrieveRecall(sessions: readonly ConversationSession[], activeId: string, query: string, includeAutonomous = true) {
   const start = performance.now()
   const empty = () => ({ evidence: undefined as string | undefined, sessionIds: [] as string[], rankedSessionIds: [] as string[],
     packingOmittedSessionIds: [] as string[], records: 0 })
@@ -106,7 +106,8 @@ export function retrieveRecall(sessions: readonly ConversationSession[], activeI
       scanned += message.content?.length ?? 0
       if (scanned > RECALL_LIMITS.scanChars || performance.now() - start > RECALL_LIMITS.scanMs) return empty()
       if ((message.role !== 'user' && message.role !== 'assistant') || typeof message.content !== 'string'
-        || message.noteDerived || message.toolCalls?.length || message.toolCallId || current.has(message.content) || !safeText(message.content)) continue
+        || message.environmentRequested || message.noteDerived || message.activityDerived || message.visualDerived || message.observationMemoryDerived || (!includeAutonomous && message.autonomousContext)
+        || message.toolCalls?.length || message.toolCallId || current.has(message.content) || !safeText(message.content)) continue
       const basis = message.role === 'assistant' ? normalizeAutonomousContext(message.autonomousContext) : undefined
       records.push({ sessionId: session.id, messageIndex, messageId: null, role: message.role,
         sourceScope: basis ? 'stored-autonomous-utterance' : message.role === 'user' ? 'stored-user-report' : 'stored-assistant-utterance',

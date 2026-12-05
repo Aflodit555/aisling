@@ -1,7 +1,7 @@
 import { createDefaultPlatformConfig, createOpenAICompatibleProvider, createUserTextStimulus } from '@aisling/core'
 import { expect, it, vi } from 'vitest'
 import { createAislingRuntime } from './aisling'
-import { formationEnableThinking, userTextEnableThinking } from './provider-factory'
+import { autonomousEnableThinking, formationEnableThinking, userTextEnableThinking } from './provider-factory'
 import { recallForModel, retrieveRecall } from './memory-recall'
 import { createNoteFormation, type NoteFormationBridge } from './note-formation'
 import { sourceRef } from './formation-evidence'
@@ -9,6 +9,13 @@ import speakers from '../../../stage-desktop/memory-subjects.json'
 
 const config = { ...createDefaultPlatformConfig().consciousness, apiKey: 'MOCK_ONLY', model: 'qwen3.7-flash', temperature: 1.2,
   baseUrl: 'https://test-workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1' }
+
+it('uses the verified bounded-output policy for autonomous Qwen 3.8 on MaaS', () => {
+  const route = { ...config, model: 'qwen3.8-flash' }
+  expect(autonomousEnableThinking(route)).toBe(false)
+  expect(userTextEnableThinking(route)).toBeUndefined()
+  expect(autonomousEnableThinking({ ...route, baseUrl: 'https://custom.invalid/v1' })).toBeUndefined()
+})
 
 it('disables thinking only for the verified model and endpoint; other routes retain their defaults', () => {
   expect(userTextEnableThinking(config)).toBe(false)

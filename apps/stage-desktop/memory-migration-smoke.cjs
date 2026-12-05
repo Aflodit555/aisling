@@ -16,7 +16,7 @@ const deadline = setTimeout(() => app.exit(2), 45_000)
 const finish = () => { clearTimeout(deadline); console.log('p4-smoke:' + phase); app.quit() }
 ;(async () => {
   if (phase === 'lock') {
-    await assert.rejects(startDesktop(opts), /exclusive profile access/); finish(); return
+    await assert.rejects(startDesktop(opts), { message: 'The Aisling Profile is already in use by another instance.' }); finish(); return
   }
   if (['legacy', 'blocked', 'unmarked'].includes(phase)) {
     await assert.rejects(startDesktop(opts), /legacy-memory-profile-cannot-use-v2|migration-not-committed|unmarked-memory-state/)

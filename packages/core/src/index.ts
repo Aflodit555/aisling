@@ -70,13 +70,16 @@ export type {
   NoteRecallContext,
   RuntimeEvent,
   TurnRecord,
+  InteractionOpportunityContext, SituationContext, UserEnvironmentInput,
 } from './runtime'
-export { createCharacterRuntime } from './runtime'
+export { ACTIVITY_OUTPUT_TOKENS, createCharacterRuntime } from './runtime'
 export type { AutonomousReplyContext, ConversationMessage } from './context'
 export { createAutonomousContext, isValidTimestamp, normalizeAutonomousContext } from './context'
 export type {
   AutonomousStimulus,
   DesktopActivitySnapshot,
+  DesktopEvidenceSample,
+  DesktopVisualEvidence,
   DesktopCandidate,
   DesktopFocusSnapshot,
   DesktopMediaSnapshot,

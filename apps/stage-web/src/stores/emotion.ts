@@ -1,4 +1,4 @@
-import type { ChatMessage } from '@aisling/core'
+import type { ConversationMessage } from '@aisling/core'
 import { defineStore } from 'pinia'
 import { markRaw, ref, shallowRef } from 'vue'
 
@@ -18,18 +18,19 @@ export interface EmotionTurn {
 
 const JUDGE_TURNS = 6
 
-function toTurns(messages: readonly ChatMessage[]): EmotionTurn[] {
+function toTurns(messages: readonly ConversationMessage[]): EmotionTurn[] {
   const turns: EmotionTurn[] = []
   for (const message of messages) {
-    if ((message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim())
+    if (!message.environmentRequested && !message.activityDerived && !message.autonomousContext
+      && (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string' && message.content.trim())
       turns.push({ speaker: message.role === 'user' ? 'user' : 'aisling', text: message.content })
   }
   return turns.slice(-JUDGE_TURNS)
 }
 
 /**
- * Aisling's emotion: Jev judges each finished reply (Electron only — the key
- * and the desktop context stay in the main process); the state machine keeps
+ * Aisling's emotion: Jev judges ordinary finished replies using conversation text.
+ * The state machine keeps
  * the shown emotion stable and lets it decay back to neutral. The Live2D layer
  * reads `state` every frame.
  */
@@ -50,8 +51,14 @@ export const useEmotionStore = defineStore('emotion', () => {
     return outcome
   }
 
-  async function judge(messages: readonly ChatMessage[]): Promise<void> {
+  async function judge(messages: readonly ConversationMessage[]): Promise<void> {
     const bridge = window.aislingDesktop
+    const latest = messages.at(-1)
+    if (latest?.environmentRequested || latest?.activityDerived || latest?.autonomousContext) {
+      revision++
+      pending.value = false
+      return
+    }
     const turns = toTurns(messages)
     if (typeof bridge?.judgeEmotion !== 'function' || !turns.length)
       return

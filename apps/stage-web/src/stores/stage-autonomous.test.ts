@@ -1,812 +1,636 @@
 import { createHash } from 'node:crypto'
-import { createAutonomousContext, createAutonomousStimulus, type ChatCompletionRequest, type ChatCompletionResult, type ConversationMessage, type DesktopActivitySnapshot } from '@aisling/core'
-import { createPinia, setActivePinia } from 'pinia'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import process from 'node:process'
+import { ACTIVITY_OUTPUT_TOKENS, createAutonomousContext, createOpenAICompatibleProvider, type ChatCompletionRequest, type DesktopActivitySnapshot, type ConversationMessage, type VisionRequest } from '@aisling/core'
+import { createPinia, disposePinia, setActivePinia } from 'pinia'
+import { afterEach, expect, it, vi } from 'vitest'
 import { createLocalStorageConversationStore } from '../conversation/conversation-store'
-import { useSettingsStore } from './settings'
-import { useStageStore } from './stage'
-import { useSpeechStore } from './speech'
-import { useEmotionStore } from './emotion'
 import type { DesktopDiagnosticRecord, DesktopObserverStatus } from '../runtime/autonomous'
+import type { AttentionInput, AttentionResult } from '../runtime/desktop-attention'
+import { SITUATION_LIMITS } from '../runtime/situation-working-state'
+import { useEmotionStore } from './emotion'
+import { useSettingsStore } from './settings'
+import { useSpeechStore } from './speech'
+import { useStageStore } from './stage'
 
-const fingerprint = (text: string) => createHash('sha256').update(text.replace(/\s+/g, ' ').trim()).digest('hex')
+type Wire = { messages: Array<{ role: string; content: string }>; max_completion_tokens?: number; tools?: unknown; stream?: boolean }
+const shown = { app: 'Document viewer', title: 'Public example', text: 'SAMPLE-431. The status panel shows a sample draft.' }
+const defer = '{"decision":"defer"}'
+const speech = 'That draft has found its second wind.'
 
-const context: DesktopActivitySnapshot = {
-  capturedAt: 1, targetHwnd: '123', sequence: 1,
-  idleSeconds: 1,
-  textFingerprint: fingerprint('const answer = 42'),
-  focus: { app: 'Code', title: 'main.ts', text: 'const answer = 42' },
-  media: [], mic: [], headphones: '',
-}
-const playingContext: DesktopActivitySnapshot = { ...context, media: [{ app: 'Player', title: 'Private Track', artist: 'Private Artist' }] }
+const piniaInstances: Array<ReturnType<typeof createPinia>> = []
+afterEach(() => {
+  for (const pinia of piniaInstances.splice(0)) disposePinia(pinia)
+  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers()
+})
 
-async function settle() {
-  for (let i = 0; i < 15; i++) await Promise.resolve()
-}
-
-describe('Stage desktop awareness integration', () => {
-  let time = 1000
-  beforeEach(() => {
-    time = 1000
-    vi.spyOn(Date, 'now').mockImplementation(() => time)
-    const storage = new Map<string, string>()
-    let enabled = false
-    vi.stubGlobal('window', {
-      localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
-      aislingDesktop: {
-        setDesktopAwareness: vi.fn(async (next: boolean) => ({ enabled: enabled = next, available: false })),
-        readDesktopContext: vi.fn(async () => ({ enabled, available: enabled, context: enabled ? context : undefined })),
-        judgeDesktopContext: vi.fn(async () => ({
-          context, scores: { shouldInterrupt: 0.9 },
-        })),
+async function setup({ activity = false, history = false, diagnostics = true, noBridge = false }: {
+  activity?: boolean; history?: boolean; diagnostics?: boolean; noBridge?: boolean
+} = {}) {
+  vi.useFakeTimers(); vi.setSystemTime(100_000)
+  const pinia = createPinia(); piniaInstances.push(pinia); setActivePinia(pinia)
+  let enabled = false, available = true, sequence = 0
+  let observerStatus: ((status: DesktopObserverStatus) => void) | undefined
+  let target: Pick<DesktopActivitySnapshot, 'targetHwnd' | 'focus' | 'media'> = { targetHwnd: '123', focus: shown, media: [] }
+  const requests: Wire[] = [], records: DesktopDiagnosticRecord[] = [], storage = new Map<string, string>()
+  const activate = vi.fn(async (next: boolean): Promise<DesktopObserverStatus> => ({ enabled: enabled = next, available: false }))
+  const read = vi.fn(async (): Promise<DesktopObserverStatus> => ({ enabled, available,
+    ...(available && { context: { ...target, capturedAt: Date.now(), sequence: ++sequence, mic: [], idleSeconds: 0, headphones: '',
+      textFingerprint: createHash('sha256').update(target.focus.text).digest('hex'), sourceStamp: `fixture/${target.targetHwnd}`, geometry: '96:800:600' } }) }))
+  const sink = vi.fn((record: DesktopDiagnosticRecord) => records.push(record))
+  const decide = vi.fn<(_request: Wire, _signal?: AbortSignal | null) => Promise<string>>().mockResolvedValue(defer)
+  const ordinary = vi.fn<(_request: Wire, _signal?: AbortSignal | null) => Promise<string>>().mockResolvedValue('The ordinary reply.')
+  const cancel = vi.fn(async (_id: string) => {})
+  const select = vi.fn<(id: string, input: AttentionInput) => Promise<AttentionResult>>()
+    .mockImplementation(async (_id, input) => ({ status: 'ok', choice: input.candidates[0]?.id ?? 'NONE', inclination: 1 }))
+  vi.stubGlobal('window', { localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) },
+    ...(noBridge ? {} : { aislingDesktop: { setDesktopAwareness: activate, readDesktopContext: read,
+      onDesktopAwarenessStatus: (listener: (status: DesktopObserverStatus) => void) => {
+        observerStatus = listener
+        return () => { observerStatus = undefined }
       },
-    })
-    setActivePinia(createPinia())
-  })
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
-
-  async function prepareStage() {
-    const settings = useSettingsStore()
-    await settings.load()
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, jevApiKey: 'test-key' })
-    const complete = vi.fn(async (_request: ChatCompletionRequest) => ({ text: 'A reply.' }))
-    settings.activeChatProvider = { id: 'test', complete }
-    const stage = useStageStore()
-    const speak = vi.spyOn(useSpeechStore(), 'speak').mockResolvedValue(undefined)
-    const judgeEmotion = vi.spyOn(useEmotionStore(), 'judge').mockResolvedValue(undefined)
-    await stage.setDesktopAwarenessEnabled(true)
-    return { settings, stage, complete, speak, judgeEmotion }
+      setDesktopEvidence: async (wanted: boolean) => ({ attention: wanted, background: false, visual: false }),
+      selectDesktopAttention: select, cancelDesktopAttention: cancel,
+      desktopDiagnostics: { enabled: diagnostics }, recordDesktopDiagnostic: sink } }) })
+  const settings = useSettingsStore()
+  await settings.load()
+  await settings.saveConsciousness({ ...settings.config.consciousness, model: 'synthetic', baseUrl: 'https://mock.invalid/v1', apiKey: 'mock' })
+  await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
+  await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, cooldownSeconds: 10 })
+  const provider = createOpenAICompatibleProvider({ model: 'synthetic', baseUrl: 'https://mock.invalid/v1', apiKey: 'mock',
+    fetchImpl: async (_url, init) => {
+      const request = JSON.parse(String(init?.body)) as Wire
+      requests.push(request)
+      const text = await (request.max_completion_tokens === ACTIVITY_OUTPUT_TOKENS || request.max_completion_tokens === 240
+        ? decide : ordinary)(request, init?.signal)
+      const payload = JSON.stringify({ choices: [{ message: { content: text } }], usage: { prompt_tokens: 200, completion_tokens: 12 } })
+      if (request.stream) return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { 'Content-Type': 'text/event-stream' } })
+      return new Response(payload, { headers: { 'Content-Type': 'application/json' } })
+    } })
+  settings.activeChatProvider = provider
+  settings.activeWebSearchTool = { name: 'synthetic_search', description: 'Search', parameters: {}, run: vi.fn() }
+  const stage = useStageStore()
+  const speak = vi.spyOn(useSpeechStore(), 'speak').mockResolvedValue(undefined)
+  const emotion = vi.spyOn(useEmotionStore(), 'judge').mockResolvedValue(undefined)
+  if (!noBridge) await stage.setDesktopAwarenessEnabled(true)
+  Object.assign(settings.config.desktopAwareness, { situationEnabled: activity, policyReplyHistoryEnabled: history })
+  return { stage, settings, provider, records, requests, decide, ordinary, speak, emotion, read, activate, sink, select, cancel,
+    target: (change: Partial<typeof target>) => { target = { ...target, ...change } },
+    available: (value: boolean) => { available = value },
+    observerStatus: (status: DesktopObserverStatus) => observerStatus?.(status),
+    sample: () => stage.tickAutonomous(),
+    settled: () => vi.waitFor(() => expect(stage.autonomous.deciding).toBe(false), { interval: 1 }),
+    tick: async () => { await stage.tickAutonomous(); await vi.waitFor(() => expect(stage.autonomous.deciding).toBe(false), { interval: 1 }) },
+    send: async (text: string) => { stage.send(text); await vi.waitFor(() => expect(stage.sending).toBe(false), { interval: 10 }) },
   }
+}
 
-  function mockDesktop(snapshot: DesktopActivitySnapshot): void {
-    snapshot = { ...snapshot, textFingerprint: fingerprint(snapshot.focus.text) }
-    vi.mocked(window.aislingDesktop!.readDesktopContext).mockResolvedValue({ enabled: true, available: true, context: snapshot })
-    vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockResolvedValue({ context: snapshot, scores: { shouldInterrupt: 0.9 } })
+const deliver = (text = speech) => JSON.stringify({ decision: 'deliver', text })
+const policyData = (req: Wire) => JSON.parse(req.messages[1]!.content)
+const updated = (decision: string, quote = shown.text, text?: string) => JSON.stringify({ decision, text,
+  activityUpdate: { claims: [{ evidenceId: 'uia-current', quote }], retracted: [], unknowns: [] } })
+const changed = { ...shown, text: 'SAMPLE-431. The worksheet now displays an additional result.' }
+
+it('keeps a newly committed UIA fact in short-term context during quiet', async () => {
+  const h = await setup({ activity: true })
+  h.settings.config.desktopAwareness.quietCognitionEnabled = true
+  await h.send('/quiet')
+  h.decide.mockResolvedValueOnce(updated('deliver', shown.text, 'This must stay silent.'))
+  vi.setSystemTime(104_000)
+  await h.tick()
+  expect(h.stage.situationStatus.commits).toBe(1)
+  expect(h.speak).not.toHaveBeenCalled()
+  expect(h.stage.messages.some(message => message.content === 'This must stay silent.')).toBe(false)
+})
+
+it.each(['cooldown', 'quiet'] as const)('updates new evidence during %s while forcibly suppressing a model deliver', async mode => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('deliver', shown.text, speech))
+  await h.tick()
+  expect(h.speak).toHaveBeenCalledOnce()
+  if (mode === 'quiet') {
+    await h.send('/quiet')
+    h.target({ focus: changed })
+    vi.setSystemTime(104_000); await h.tick()
+    expect(h.select).toHaveBeenCalledOnce()
+  h.settings.config.desktopAwareness.quietCognitionEnabled = true
   }
+  h.target({ focus: changed })
+  h.decide.mockResolvedValueOnce(updated('deliver', changed.text, 'Forbidden unsolicited speech.'))
+  vi.setSystemTime(104_000); await h.tick()
+  vi.setSystemTime(105_000); await h.tick()
+  expect(h.select).toHaveBeenCalledTimes(2)
+  expect(h.decide).toHaveBeenCalledTimes(2)
+  expect(policyData(h.decide.mock.calls[1]![0]).expressionAllowed).toBe(false)
+  expect(h.stage.situationStatus.commits).toBe(2)
+  expect(h.speak).toHaveBeenCalledOnce()
+  expect(h.stage.messages.some(message => message.content === 'Forbidden unsolicited speech.')).toBe(false)
+  for (const at of [106_000, 108_000, 110_000]) { vi.setSystemTime(at); await h.tick() }
+  expect(h.decide).toHaveBeenCalledTimes(2)
+})
 
-  it('rolls native activation back if saving its enabled state fails', async () => {
-    const { settings, stage } = await prepareStage()
-    await stage.setDesktopAwarenessEnabled(false)
-    vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => { throw new Error('synthetic storage failure') })
-    await expect(stage.setDesktopAwarenessEnabled(true)).rejects.toThrow('Could not save settings.')
-    expect(stage.autonomous.enabled).toBe(false)
-    expect(settings.config.desktopAwareness.enabled).toBe(false)
-    expect(window.aislingDesktop!.setDesktopAwareness).toHaveBeenLastCalledWith(false)
-  })
+it('uses successive unspoken observations in a normal streamed continuation without waiting for Attention', async () => {
+  const h = await setup({ activity: true })
+  await h.send('/quiet')
+  await h.tick()
+  await h.send('I am working on SAMPLE-431')
+  h.target({ focus: changed })
+  vi.setSystemTime(104_000); await h.tick()
+  await h.send('finally got it')
+  const request = h.ordinary.mock.calls.at(-1)![0]
+  const wire = JSON.stringify(request)
+  expect(wire).toContain(changed.text)
+  expect(wire).toContain(shown.text)
+  expect(wire).toContain('recentObservations')
+  expect(h.select).not.toHaveBeenCalled()
+  expect(h.decide).not.toHaveBeenCalled()
+  expect(request.stream).toBe(true)
+  await h.send('What would you cook for dinner?')
+  const unrelated = h.ordinary.mock.calls.at(-1)![0]
+  expect(unrelated.messages.some(message => message.content.startsWith('[Short-term understanding]'))).toBe(false)
+})
 
-  it('reports native refusal as off and saves edits without restarting a running observer', async () => {
-    const { settings, stage } = await prepareStage()
-    const calls = vi.mocked(window.aislingDesktop!.setDesktopAwareness).mock.calls.length
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, cooldownSeconds: 60 })
-    expect(window.aislingDesktop!.setDesktopAwareness).toHaveBeenCalledTimes(calls)
-    expect(stage.autonomous.enabled).toBe(true)
-    await stage.setDesktopAwarenessEnabled(false)
-    vi.mocked(window.aislingDesktop!.setDesktopAwareness).mockResolvedValueOnce({ enabled: false, available: false, error: 'Could not start module.' })
-    await stage.setDesktopAwarenessEnabled(true)
-    expect(stage.autonomous.enabled).toBe(false)
-    expect(settings.config.desktopAwareness.enabled).toBe(false)
-    expect(stage.autonomous.error).toBe('Could not start module.')
-  })
-
-  it('commits speech and compact basis only after delivery, then supplies both to a user follow-up', async () => {
-    const records: DesktopDiagnosticRecord[] = []
-    window.aislingDesktop!.desktopDiagnostics = { enabled: true, replyText: false }
-    window.aislingDesktop!.recordDesktopDiagnostic = record => records.push(record)
-    const { stage, complete } = await prepareStage()
-    let finish!: (result: ChatCompletionResult) => void
-    complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    const candidate = { id: 'c', objectId: 'o', source: 'foreground' as const, change: 'appeared' as const,
-      snapshot: { capturedAt: 1000, targetHwnd: '123', sequence: 1 },
-      target: { app: 'Browser', title: 'Research paper', text: 'A public research observation. '.repeat(300) + 'foo@example.com' } }
-    stage.sendStimulus(createAutonomousStimulus({ candidate }))
-    expect(stage.runtime.history).toEqual([])
-    expect(createLocalStorageConversationStore().get(stage.activeSessionId)!.messages).toEqual([])
-    time = 2500; finish({ text: '这个结论还挺大胆。' })
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    const saved = createLocalStorageConversationStore().get(stage.activeSessionId)!.messages
-    expect(saved).toHaveLength(1)
-    expect(saved[0]!.createdAt).toBe(2500)
-    expect(saved[0]!.autonomousContext).toMatchObject({ deliveredAt: 2500, observedAt: 1000, source: 'foreground',
-      candidateId: 'c', objectId: 'o', title: 'Research paper' })
-    expect(saved[0]!.autonomousContext!.excerpt!.length).toBeLessThanOrEqual(240)
-    expect(JSON.stringify(saved)).not.toMatch(/targetHwnd|sequence|foo@example.com/)
-    expect(stage.runtime.history).toEqual(saved)
-    stage.send('你刚才为什么说这个结论大胆？')
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    const messages = complete.mock.calls[1]![0].messages
-    expect(messages[1]!.content).toContain('[Past autonomous utterance basis]')
-    expect(messages[1]!.content).toContain('1970-01-01T00:00:01.000Z')
-    expect(messages[1]!.content).toContain('1970-01-01T00:00:02.500Z')
-    expect(messages[2]).toEqual({ role: 'assistant', content: '这个结论还挺大胆。' })
-    expect(messages.every(message => !('autonomousContext' in message))).toBe(true)
-    expect(records.filter(record => record.type === 'context-assembled').at(-1))
-      .toMatchObject({ reason: 'session-window', basisCount: 1, selectedMessages: 1 })
-    expect(complete).toHaveBeenCalledTimes(2)
-  })
-
-  it('restores over 200 small messages and basis across sessions/restart and removes deleted context', async () => {
-    const { stage, complete } = await prepareStage()
-    const store = createLocalStorageConversationStore()
-    const session = store.get(stage.activeSessionId)!
-    const candidate = { id: 'a', objectId: 'song-a', source: 'media' as const, change: 'appeared' as const,
-      snapshot: { capturedAt: 100, targetHwnd: '123', sequence: 1 }, target: { app: 'Player', title: 'Song A', artist: 'B' } }
-    const history: ConversationMessage[] = Array.from({ length: 105 }, (_, i) => [
-      { role: 'user' as const, content: i === 0 ? 'oldest detail' : `${i}` }, { role: 'assistant' as const, content: 'ok' },
-    ]).flat()
-    session.messages = [...history, { role: 'assistant', content: 'Song A comment', autonomousContext: createAutonomousContext(candidate, 200) }]
-    store.save(session); stage.switchSession(session.id)
-    expect(stage.runtime.history).toHaveLength(211)
-    stage.send('再说一下之前的约定和歌曲')
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(JSON.stringify(complete.mock.calls.at(-1)![0].messages)).toContain('oldest detail')
-    expect(store.get(session.id)!.messages).toHaveLength(213)
-    stage.newConversation()
-    const newId = stage.activeSessionId
-    stage.send('new session')
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(JSON.stringify(complete.mock.calls.at(-1)![0].messages)).not.toMatch(/oldest detail|Song A/)
-    stage.switchSession(session.id)
-    expect(stage.runtime.history[210]!.autonomousContext?.objectId).toBe('song-a')
-    setActivePinia(createPinia())
-    const restartedSettings = useSettingsStore(); await restartedSettings.load()
-    restartedSettings.activeChatProvider = { id: 'test', complete }
-    const restarted = useStageStore()
-    expect(restarted.activeSessionId).toBe(session.id)
-    expect(restarted.runtime.history[210]!.autonomousContext?.observedAt).toBe(100)
-    restarted.send('刚才说的歌呢？')
-    await vi.waitFor(() => expect(restarted.sending).toBe(false))
-    expect(JSON.stringify(complete.mock.calls.at(-1)![0].messages)).toContain('Song A')
-    restarted.deleteSession(session.id)
-    expect(store.get(session.id)).toBeUndefined(); expect(restarted.activeSessionId).toBe(newId)
-    restarted.send('现在呢？')
-    await vi.waitFor(() => expect(restarted.sending).toBe(false))
-    expect(JSON.stringify(complete.mock.calls.at(-1)![0].messages)).not.toMatch(/oldest detail|Song A|Past autonomous/)
-  })
-
-  it.each(['failed', 'empty', 'expired'] as const)('does not commit %s autonomous output or basis', async (outcome) => {
-    const { stage, complete, speak } = await prepareStage()
-    if (outcome === 'failed') complete.mockRejectedValueOnce(new Error('offline'))
-    if (outcome === 'empty') complete.mockResolvedValueOnce({ text: ' ' })
-    if (outcome === 'expired') {
-      complete.mockImplementationOnce(async () => {
-        time = 40000
-        mockDesktop({ ...playingContext, capturedAt: 1 })
-        return { text: 'expired media reply' }
-      })
+it('bounds a five-minute virtual quiet replay and reports its process resource measurements', async () => {
+  const metrics = []
+  for (const allowed of [false, true]) {
+    const h = await setup({ activity: true })
+    h.settings.config.desktopAwareness.quietCognitionEnabled = allowed
+    await h.send('/quiet')
+    h.decide.mockImplementation(async request => updated('deliver', policyData(request).opportunity.target.text, 'Must remain silent'))
+    const cpu = process.cpuUsage(), start = vi.getRealSystemTime()
+    let registryPeak = 0, rssPeak = process.memoryUsage().rss
+    for (let second = 3; second <= 303; second++) {
+      h.target({ focus: { ...shown, text: `SAMPLE-431. Synthetic result version ${Math.floor(second / 35)}.` } })
+      vi.setSystemTime(100_000 + second * 1000)
+      await h.tick()
+      registryPeak = Math.max(registryPeak, h.stage.autonomous.observations.length)
+      rssPeak = Math.max(rssPeak, process.memoryUsage().rss)
     }
-    stage.sendStimulus(createAutonomousStimulus({ candidate: { id: 'c', objectId: 'o', source: 'media', change: 'appeared',
-      snapshot: { capturedAt: 1, targetHwnd: '123', sequence: 1 }, target: playingContext.media[0]! } }))
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(stage.runtime.history).toEqual([])
-    expect(createLocalStorageConversationStore().get(stage.activeSessionId)!.messages).toEqual([])
-    expect(speak).not.toHaveBeenCalled()
-    if (outcome === 'expired') expect(stage.autonomous.decisions.some(decision => decision.reason === 'media-stale')).toBe(true)
+    const texts = h.decide.mock.calls.map(([request]) => policyData(request).opportunity.target.text)
+    expect(new Set(texts).size).toBe(texts.length)
+    expect(h.select.mock.calls.length).toBeLessThanOrEqual(10)
+    expect(h.decide.mock.calls.length).toBeLessThanOrEqual(10)
+    expect(h.stage.situationStatus.commits).toBe(h.decide.mock.calls.length)
+    expect(registryPeak).toBeLessThanOrEqual(32)
+    expect(h.speak).not.toHaveBeenCalled()
+    if (!allowed) expect(h.select).not.toHaveBeenCalled()
+    metrics.push({ quietRemote: allowed, simulatedSeconds: 301, elapsedMs: vi.getRealSystemTime() - start,
+      cpuMicroseconds: process.cpuUsage(cpu), rssPeakBytes: rssPeak, registryPeak,
+      imageCachePeak: 0, jev: h.select.mock.calls.length, chat: h.decide.mock.calls.length,
+      commits: h.stage.situationStatus.commits, duplicateRequests: texts.length - new Set(texts).size })
+  }
+  console.log('P4B_VIRTUAL_REPLAY ' + JSON.stringify(metrics))
+})
+
+it('keeps a committed recognition and sampling through quiet and a busy ordinary chat, then clears local evidence on shutoff', async () => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('defer'))
+  await h.tick()
+  const initial = h.stage.autonomous.observations[0]!.candidateId
+  await h.send('/quiet')
+  let finish!: (text: string) => void
+  h.ordinary.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  h.stage.send('A separate question about music.')
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 1 })
+  h.target({ focus: changed })
+  const startingReads = h.read.mock.calls.length
+  for (const at of [101_000, 102_000, 133_000]) { vi.setSystemTime(at); await h.sample() }
+  expect(h.read).toHaveBeenCalledTimes(startingReads + 3)
+  expect(h.stage.situationStatus).toMatchObject({ enabled: true, revision: 1, commits: 1 })
+  expect(h.stage.autonomous.observations[0]!.candidateId).toBe(initial)
+  expect(h.select).toHaveBeenCalledOnce()
+  expect(h.decide).toHaveBeenCalledOnce()
+  finish('The ordinary reply.')
+  await vi.waitFor(() => expect(h.stage.sending).toBe(false), { interval: 1 })
+  await h.stage.setDesktopAwarenessEnabled(false)
+  expect(h.stage.autonomous.observations).toEqual([])
+  expect(h.stage.situationStatus).toMatchObject({ enabled: false, revision: 0 })
+  await h.sample()
+  expect(h.read).toHaveBeenCalledTimes(startingReads + 3)
+  expect(h.stage.messages.some(message => message.content === 'The ordinary reply.')).toBe(true)
+})
+
+it('revokes Chat during either request type, while retaining local recognition and Jev eligibility', async () => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('defer'))
+  await h.tick()
+  h.settings.config.desktopAwareness.desktopChatEnabled = false
+  h.target({ targetHwnd: '84', focus: changed })
+  vi.setSystemTime(105_000)
+  await h.tick()
+  expect(h.select).toHaveBeenCalledOnce()
+  expect(h.decide).toHaveBeenCalledOnce()
+  await h.send('What is on the current screen?')
+  expect(JSON.stringify(h.ordinary.mock.calls.at(-1)?.[0])).not.toContain(changed.text)
+
+  h.settings.config.desktopAwareness.desktopChatEnabled = true
+  let finish!: (text: string) => void
+  h.ordinary.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  h.stage.send('What is on the current screen?')
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 1 })
+  const [wire, signal] = h.ordinary.mock.calls.at(-1)!
+  expect(JSON.stringify(wire)).toContain(changed.text)
+  h.settings.config.desktopAwareness.desktopChatEnabled = false
+  expect(signal?.aborted).toBe(true)
+  finish('Late desktop answer')
+  await vi.waitFor(() => expect(h.stage.sending).toBe(false), { interval: 1 })
+  expect(h.stage.messages.some(message => message.content === 'Late desktop answer')).toBe(false)
+  expect(h.stage.situationStatus.enabled).toBe(true)
+  expect(h.stage.autonomous.observations.length).toBeGreaterThan(0)
+})
+
+it('revokes and ignores an uncooperative Attention result without affecting ordinary Chat or local evidence', async () => {
+  const h = await setup({ activity: true })
+  let finish!: (result: AttentionResult) => void
+  h.select.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await h.sample()
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 1 })
+  h.settings.config.desktopAwareness.attentionEnabled = false
+  await Promise.resolve()
+  expect(h.cancel).toHaveBeenCalledExactlyOnceWith(h.select.mock.calls[0]![0])
+  finish({ status: 'ok', choice: 'c1' })
+  await h.settled()
+  expect(h.decide).not.toHaveBeenCalled()
+  expect(h.stage.autonomous.observations).toHaveLength(1)
+  await h.send('What is on the current screen?')
+  expect(JSON.stringify(h.ordinary.mock.calls.at(-1)?.[0])).toContain(shown.text)
+})
+
+it('refuses old route consent and never delivers an old autonomous result after a receiver switch', async () => {
+  const h = await setup({ activity: true })
+  let finish!: (text: string) => void
+  h.decide.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await h.sample()
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 1 })
+  const original = h.settings.config.consciousness
+  await h.settings.saveConsciousness({ ...original, baseUrl: 'https://second.invalid/v1' })
+  expect(h.settings.desktopChatAuthorized).toBe(false)
+  expect(h.decide.mock.calls[0]![1]?.aborted).toBe(true)
+  finish(updated('deliver', shown.text, speech))
+  await h.settled()
+  expect(h.stage.situationStatus.commits).toBe(0)
+  expect(h.speak).not.toHaveBeenCalled()
+  h.settings.activeChatProvider = h.provider
+  await h.send('What is on the current screen?')
+  expect(JSON.stringify(h.ordinary.mock.calls.at(-1)?.[0])).not.toContain(shown.text)
+  await h.settings.saveConsciousness(original)
+  expect(h.settings.desktopChatAuthorized).toBe(false)
+  await h.settings.acceptDesktopAwarenessConsent(h.settings.chatRecipient)
+  expect(h.settings.desktopChatAuthorized).toBe(true)
+})
+
+it.each([true, false])('sends a user image by the declared route without attention (%s is direct)', async direct => {
+  const h = await setup()
+  const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jqv0AAAAASUVORK5CYII='), c => c.charCodeAt(0))
+  const close = vi.fn()
+  vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 1, height: 1, close })))
+  const complete = vi.fn(async (_request: ChatCompletionRequest) => ({ text: 'The reply about the fixture.' }))
+  const analyze = vi.fn(async (_request: VisionRequest) => ({ text: 'There is one blue panel.' }))
+  h.settings.activeChatProvider = { id: 'fixture', supportsImages: direct, complete }
+  h.settings.activeVisionProvider = { id: 'fixture-vision', analyze }
+  await h.stage.sendImage({ data: png.buffer, mimeType: 'image/png' }, 'Which panel is visible?')
+  await vi.waitFor(() => expect(h.stage.sending).toBe(false), { interval: 1 })
+  expect(h.select).not.toHaveBeenCalled()
+  expect(complete).toHaveBeenCalledOnce()
+  expect(close).toHaveBeenCalledOnce()
+  const user = complete.mock.calls[0]![0].messages.find(message => message.role === 'user')!
+  if (direct) {
+    expect(analyze).not.toHaveBeenCalled()
+    expect(user.content).toBe('Which panel is visible?')
+    expect(user.images?.[0]?.data).toBe(png.buffer)
+  } else {
+    expect(analyze).toHaveBeenCalledOnce()
+    expect(analyze.mock.calls[0]![0].prompt).toContain('Which panel is visible?')
+    expect(user.images).toBeUndefined()
+    expect(user.content).toContain('one blue panel')
+  }
+  expect(h.stage.runtime.history[0]).toMatchObject({ role: 'user', content: '[image] Which panel is visible?' })
+  expect(h.stage.runtime.history.some(message => message.images?.length)).toBe(false)
+})
+
+it('commits on defer and uses that state in the next real candidate, then delivers and updates independently', async () => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('defer'))
+  await h.tick()
+  expect(h.decide).toHaveBeenCalledOnce()
+  expect(h.stage.situationStatus.commits).toBe(1)
+  expect(h.speak).not.toHaveBeenCalled()
+  expect(h.stage.runtime.history).toEqual([])
+  await vi.advanceTimersByTimeAsync(10_000)
+  await h.tick()
+  expect(h.decide).toHaveBeenCalledOnce()
+  expect(h.select).toHaveBeenCalledOnce()
+  h.target({ focus: changed })
+  h.decide.mockResolvedValueOnce(updated('deliver', changed.text, speech))
+  await vi.advanceTimersByTimeAsync(1000); await h.tick()
+  await vi.advanceTimersByTimeAsync(1000); await h.tick()
+  expect(h.decide).toHaveBeenCalledTimes(2)
+  const request = h.decide.mock.calls[1]![0]
+  expect(request).not.toHaveProperty('tools')
+  expect(request.stream).toBe(false)
+  const data = policyData(request)
+  expect(data).toMatchObject({ opportunity: { source: 'foreground', target: changed } })
+  expect(h.select.mock.calls[1]![1].candidates[0]!.activityContext).toBe(data.activityContext)
+  expect(JSON.parse(data.activityContext)).toMatchObject({ mode: 'as-of', revision: 1, asOf: 100_000,
+    evidence: [{ id: 'o1', kind: 'observation', source: { app: shown.app } }] })
+  expect(h.stage.situationStatus).toMatchObject({ commits: 2, contextRequests: 1 })
+  const saved = createLocalStorageConversationStore().get(h.stage.activeSessionId)!.messages
+  expect(saved).toMatchObject([{ role: 'assistant', content: speech, activityDerived: true,
+    autonomousContext: { source: 'foreground', title: shown.title, observedAt: Date.parse(data.opportunity.observedAt) } }])
+  expect(h.stage.runtime.history).toEqual(saved)
+  expect(h.speak).toHaveBeenCalledExactlyOnceWith(speech, expect.any(String))
+  expect(h.emotion).toHaveBeenCalledOnce()
+  expect(h.records.filter(r => r.type === 'policy-fetch')).toHaveLength(2)
+  const delivery = h.records.find(r => r.type === 'delivery')!
+  const accepted = h.records.find(r => r.type === 'delivery-accepted')!
+  for (const type of ['candidate-created', 'attention-result', 'attention-dispatch', 'chat-fetch', 'chat-result', 'activity-update'])
+    expect(h.records.some(r => r.type === type && r.requestId === accepted.requestId)).toBe(true)
+  expect(h.records.find(r => r.type === 'policy-result' && r.outcome === 'deliver')).toMatchObject({
+    stimulusId: delivery.stimulusId, candidateId: delivery.candidateId, inputTokens: 200, outputTokens: 12, injected: true })
+  expect(delivery).not.toHaveProperty('replyText')
+  await h.send('Why did you say that?')
+  expect(JSON.stringify(h.requests.at(-1)!.messages)).toContain('[Past autonomous utterance basis]')
+  expect(JSON.stringify(h.requests.at(-1)!.messages)).not.toContain('activityContext')
+})
+
+it.each(['defer', 'plain words', 'blank text', 'provider failure'])('keeps %s out of UI, history, TTS and emotion', async kind => {
+  const h = await setup()
+  if (kind === 'plain words') h.decide.mockResolvedValueOnce('I watched you edit this.')
+  if (kind === 'blank text') h.decide.mockResolvedValueOnce(deliver(' '))
+  if (kind === 'provider failure') h.decide.mockRejectedValueOnce(new Error('offline'))
+  h.target({ focus: { ...shown, text: 'Explorer entry: sample.ts' } })
+  await h.tick()
+  await vi.advanceTimersByTimeAsync(10_000)
+  await h.tick()
+  expect(h.decide).toHaveBeenCalledOnce()
+  expect(policyData(h.decide.mock.calls[0]![0])).not.toHaveProperty('activityContext')
+  expect(h.stage.messages).toEqual([])
+  expect(h.stage.runtime.history).toEqual([])
+  expect(h.speak).not.toHaveBeenCalled()
+  expect(h.emotion).not.toHaveBeenCalled()
+  expect(h.records.filter(r => r.type === 'delivery')).toHaveLength(0)
+})
+
+it('sends a bounded same-target quotation only with consent', async () => {
+  const h = await setup({ history: true })
+  h.decide.mockResolvedValueOnce(deliver())
+  await h.tick()
+  const deliveredAt = h.stage.autonomous.cooldownStartedAt
+  await vi.advanceTimersByTimeAsync(10_000)
+  h.target({ focus: { ...shown, text: 'A second visible excerpt.' } })
+  await h.tick()
+  await vi.advanceTimersByTimeAsync(2000)
+  await h.tick()
+  expect(policyData(h.decide.mock.calls[1]![0]).recentReply).toEqual({ deliveredAt, summary: speech })
+  vi.setSystemTime(161_000)
+  h.target({ targetHwnd: '456', focus: { ...shown, title: 'Other title', text: 'Another document.' } })
+  await h.tick()
+  await vi.advanceTimersByTimeAsync(2000)
+  await h.tick()
+  expect(policyData(h.decide.mock.calls[2]![0])).not.toHaveProperty('recentReply')
+  expect(h.speak).toHaveBeenCalledOnce()
+  expect(h.stage.situationStatus.commits).toBe(0)
+})
+
+it('keeps time and evidence for a media target separate from foreground', async () => {
+  const h = await setup({ activity: true })
+  h.target({ focus: { app: 'Player', title: 'Playing', text: 'Synthetic lyrics' },
+    media: [{ app: 'Player', title: 'Synthetic recording', artist: 'Public artist' }] })
+  await h.tick()
+  await vi.advanceTimersByTimeAsync(2000)
+  await h.tick()
+  const request = h.decide.mock.calls[0]![0]
+  expect(policyData(request)).toMatchObject({ opportunity: { source: 'media', target: { title: 'Synthetic recording' } } })
+  expect(request.messages[0]!.content).toContain('Media metadata gives no choice or preference')
+  expect(request.messages[1]!.content).not.toMatch(/Synthetic lyrics|activityContext/)
+})
+
+it('sends the actual earlier visible states in one request after a stable change', async () => {
+  const h = await setup()
+  await h.tick()
+  vi.setSystemTime(103_000)
+  h.target({ focus: { ...shown, text: 'A transient panel excerpt.' } })
+  await h.tick()
+  vi.setSystemTime(104_000)
+  h.target({ focus: { ...shown, text: 'A new stable panel excerpt.' } })
+  await h.tick()
+  vi.setSystemTime(105_000)
+  h.decide.mockResolvedValueOnce(deliver())
+  await h.tick()
+  expect(h.decide).toHaveBeenCalledTimes(2)
+  expect(policyData(h.decide.mock.calls[1]![0]).opportunity).toMatchObject({
+    target: { text: 'A new stable panel excerpt.' },
+    earlierVisibleEvidence: [
+      { source: 'uia', excerpt: shown.text, observedAt: new Date(100_000).toISOString() },
+      { source: 'uia', excerpt: 'A transient panel excerpt.', observedAt: new Date(103_000).toISOString() },
+    ],
   })
+  const saved = createLocalStorageConversationStore().get(h.stage.activeSessionId)!.messages
+  expect(saved).toMatchObject([{ role: 'assistant', content: speech, activityDerived: true }])
+  expect(JSON.stringify(saved)).not.toContain('A transient panel excerpt.')
+})
 
-  it('keeps delivered A and its basis for user chat while B generation sees only B', async () => {
-    const { stage, complete } = await prepareStage()
-    const a = { id: 'a', objectId: 'song-a', source: 'media' as const, change: 'appeared' as const,
-      snapshot: { capturedAt: 1000, targetHwnd: '123', sequence: 1 }, target: { app: 'player', title: 'Song A', artist: 'Artist A' } }
-    mockDesktop({ ...context, capturedAt: time, media: [a.target] })
-    stage.sendStimulus(createAutonomousStimulus({ candidate: a }))
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(stage.runtime.history[0]!.autonomousContext?.title).toBe('Song A')
-    const b = { ...a, id: 'b', objectId: 'song-b', target: { ...a.target, title: 'Song B', artist: 'Artist B' } }
-    mockDesktop({ ...context, capturedAt: time, media: [b.target] })
-    stage.sendStimulus(createAutonomousStimulus({ candidate: b }))
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    const request = JSON.stringify(complete.mock.calls[1]![0].messages)
-    expect(request).toContain('Song B'); expect(request).not.toMatch(/Song A|Artist A|Past autonomous/)
-    stage.send('你之前评论 A 时指的是什么？')
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(JSON.stringify(complete.mock.calls[2]![0].messages)).toContain('Song A')
-  })
+it.each(['user', 'quiet', 'switch', 'foreground', 'provider'] as const)('invalidates an uncooperative in-flight policy on %s', async reason => {
+  const h = await setup()
+  let finish!: (text: string) => void
+  h.decide.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await h.sample()
+  await vi.waitFor(() => expect(h.decide).toHaveBeenCalledOnce(), { interval: 1 })
+  const signal = h.decide.mock.calls[0]![1]
+  if (reason === 'user') await h.send('A question came first.')
+  if (reason === 'quiet') await h.send('/quiet')
+  if (reason === 'switch') h.stage.newConversation()
+  if (reason === 'foreground') {
+    h.target({ targetHwnd: '456' })
+    await h.sample()
+  }
+  if (reason === 'provider') h.settings.activeChatProvider = { id: 'replacement', complete: vi.fn() }
+  expect(signal?.aborted).toBe(true)
+  finish(deliver('Late secret phrase.'))
+  await h.settled()
+  expect(JSON.stringify(h.stage.runtime.history)).not.toContain('Late secret phrase.')
+  expect(h.records.filter(r => r.type === 'delivery')).toHaveLength(0)
+  expect(h.speak.mock.calls.flat()).not.toContain('Late secret phrase.')
+  if (reason === 'user') expect(h.stage.runtime.history.at(-1)?.content).toBe('The ordinary reply.')
+})
 
-  it.each([
-    ['https://api.ppio.com/openai', 'qwen/qwen3.8-flash', false],
-    ['https://other.invalid/v1', 'qwen/qwen3.8-flash', undefined],
-    ['https://api.ppio.com/openai', 'other-model', undefined],
-  ] as const)('only A receives the route-specific thinking override (%s, %s)', async (baseUrl, model, expected) => {
-    vi.useFakeTimers()
-    try {
-      const { settings, stage, complete } = await prepareStage()
-      settings.config.consciousness = { ...settings.config.consciousness, baseUrl, model }
-      complete.mockImplementation(async request => {
-        if (!request.maxOutputTokens) return { text: 'B reply' }
-        const i = JSON.parse(request.messages[1]!.content!), e = i.incoming[0]
-        return { text: JSON.stringify({ scope: i.scope, baseRevision: i.baseRevision, covered: i.incoming.map((e: { id: string }) => e.id),
-          claims: [{ kind: 'fact', text: 'Source reports a value', evidence: [{ id: e.id, version: e.version, quote: e.text }] }], retracted: [], unknowns: [] }) }
-      })
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: true })
-      vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockResolvedValue({ context, scores: { shouldInterrupt: 0.1 } })
-      await stage.tickAutonomous(); await vi.advanceTimersByTimeAsync(1500)
-      const a = complete.mock.calls.find(([r]) => !!r.maxOutputTokens)![0]
-      expect(a.enableThinking).toBe(expected); expect(a.maxOutputTokens).toBe(800)
-      if (expected === undefined) expect(a).not.toHaveProperty('enableThinking')
-      stage.send('An ordinary message'); await settle()
-      const b = complete.mock.calls.find(([r]) => !r.maxOutputTokens)![0]
-      expect(b).not.toHaveProperty('enableThinking')
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: false })
-      stage.send('Another ordinary message'); await settle()
-      expect(complete.mock.calls.at(-1)![0]).not.toHaveProperty('enableThinking')
-      const count = complete.mock.calls.length
-      await vi.advanceTimersByTimeAsync(20_000); expect(complete).toHaveBeenCalledTimes(count)
-    }
-    finally { vi.useRealTimers() }
-  })
+it('discards context-dependent speech and its update when activity understanding is disabled mid-request', async () => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('defer'))
+  await h.tick(); await vi.advanceTimersByTimeAsync(10_000)
+  h.target({ focus: changed })
+  let finish!: (text: string) => void
+  h.decide.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await h.sample()
+  await vi.advanceTimersByTimeAsync(1000); await h.sample()
+  await vi.waitFor(() => expect(h.decide).toHaveBeenCalledTimes(2), { interval: 1 })
+  expect(policyData(h.decide.mock.calls[1]![0])).toHaveProperty('activityContext')
+  h.settings.config.desktopAwareness.situationEnabled = false
+  finish(updated('deliver', changed.text, speech))
+  await h.settled()
+  expect(h.speak).not.toHaveBeenCalled()
+  expect(h.stage.situationStatus.commits).toBe(1)
+  expect(h.records.at(-1)).toMatchObject({ type: 'gate', reason: 'context-stale' })
+})
 
-  it('runs opted-in A after a declined Jev, feeds ready context to B and clears it on OFF', async () => {
-    vi.useFakeTimers()
-    try {
-      const records: DesktopDiagnosticRecord[] = []
-      window.aislingDesktop!.desktopDiagnostics = { enabled: true, replyText: false }
-      window.aislingDesktop!.recordDesktopDiagnostic = r => records.push(r)
-      const { settings, stage, complete } = await prepareStage()
-      const inputs: import('../runtime/situation-working-state').SituationInput[] = []
-      complete.mockImplementation(async request => {
-        if (request.maxOutputTokens) {
-          const input = JSON.parse(request.messages[1]!.content!) as import('../runtime/situation-working-state').SituationInput
-          inputs.push(input)
-          const e = input.incoming.at(-1) ?? input.evidence[0]!
-          return { text: JSON.stringify({ scope: input.scope, baseRevision: input.baseRevision, covered: input.incoming.map(e => e.id),
-            claims: [{ kind: 'fact', text: `Source reports ${e.text}`, evidence: [{ id: e.id, version: e.version, quote: e.text }] }],
-            retracted: [], unknowns: [] }) }
-        }
-        return { text: 'A delivered remark.' }
-      })
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: true })
-      vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockResolvedValue({ context, scores: { shouldInterrupt: 0.1 } })
-      await stage.tickAutonomous()
-      expect(complete).not.toHaveBeenCalled()
-      await vi.advanceTimersByTimeAsync(10_000)
-      expect(stage.situationStatus.revision).toBe(1)
-      stage.send('解释当前页面的变化')
-      await settle()
-      expect(stage.sending).toBe(false)
-      const b = complete.mock.calls.find(([r]) => !r.maxOutputTokens)![0]
-      expect(JSON.stringify(b.messages)).toContain('[Short-term understanding]')
-      expect(JSON.stringify(stage.runtime.history)).not.toContain('[Short-term understanding]')
-      const aEnd = records.find(r => r.type === 'p2-a-update-end')!, bContext = records.find(r => r.type === 'p2-b-context')!
-      expect(aEnd).toMatchObject({ committed: true, revision: 1 })
-      expect(bContext).toMatchObject({ injected: true, revision: 1, updateId: aEnd.updateId, scopeId: aEnd.scopeId, scopeMatched: true })
-      expect(records.find(r => r.type === 'p2-b-delivery')).toMatchObject({ turnId: bContext.turnId, revision: 1, updateId: aEnd.updateId, delivered: true })
-      await vi.advanceTimersByTimeAsync(10_000)
-      expect(inputs).toHaveLength(1)
-      expect(JSON.stringify(inputs)).not.toContain('A delivered remark.')
-      expect(stage.situationStatus.calls).toBe(1)
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: false })
-      expect(stage.situationStatus.enabled).toBe(false); expect(stage.situationStatus.pending).toBe(0)
-      stage.send('解释当前页面')
-      await settle()
-      expect(JSON.stringify(complete.mock.calls.at(-1)![0])).not.toContain('[Short-term understanding]')
-      expect(records.filter(r => r.type === 'p2-b-context').at(-1)).toMatchObject({ injected: false, reason: 'feature-disabled', contextChars: 0 })
-      expect(JSON.stringify(records.filter(r => r.type.startsWith('p2-')))).not.toContain('const answer')
-      const count = complete.mock.calls.length
-      await vi.advanceTimersByTimeAsync(20_000)
-      expect(complete).toHaveBeenCalledTimes(count)
-    }
-    finally { vi.useRealTimers() }
-  })
+it('honors Quiet during a user question and saves the ordinary answer once', async () => {
+  const h = await setup()
+  let finish!: (value: { text: string }) => void
+  h.settings.activeChatProvider = { id: 'mock', complete: () => new Promise(resolve => { finish = resolve }) }
+  h.stage.send('A normal question')
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 1 })
+  expect(h.stage.sending).toBe(true)
+  h.stage.send('/quiet')
+  expect(h.stage.autonomous.preference).toBe('quiet')
+  finish({ text: 'The final answer.' })
+  await vi.waitFor(() => expect(h.stage.sending).toBe(false), { interval: 1 })
+  expect(h.stage.runtime.history.map(m => m.content)).toEqual([
+    'A normal question', '/quiet', '我先不主动说话，你找我时我照常回答。', 'The final answer.',
+  ])
+  expect(h.speak).toHaveBeenCalledExactlyOnceWith('The final answer.')
+})
 
-  it('does not feed cancelled autonomous output to A; session changes invalidate old understanding', async () => {
-    vi.useFakeTimers()
-    try {
-      const { settings, stage, complete } = await prepareStage()
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: true })
-      let finish!: (result: ChatCompletionResult) => void
-      complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-      await stage.tickAutonomous()
-      stage.send('/quiet'); finish({ text: 'Revoked claim' }); await settle()
-      expect(stage.situationStatus.pending).toBe(1)
-      stage.newConversation()
-      expect(stage.situationStatus.pending).toBe(0)
-      await vi.advanceTimersByTimeAsync(20_000)
-      expect(complete).toHaveBeenCalledOnce()
-    }
-    finally { vi.useRealTimers() }
-  })
+it('falls back when activity expires after a capture gap', async () => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('defer'))
+  await h.tick(); await vi.advanceTimersByTimeAsync(2000)
+  expect(h.stage.situationStatus.revision).toBe(1)
+  h.available(false)
+  await h.tick()
+  await vi.advanceTimersByTimeAsync(SITUATION_LIMITS.parkedMs + 1)
+  h.available(true)
+  h.target({ focus: { ...shown, text: 'Another sample draft.' } })
+  await h.tick()
+  vi.setSystemTime(Date.now() + 1)
+  await h.tick()
+  expect(h.decide).toHaveBeenCalledTimes(2)
+  expect(policyData(h.decide.mock.calls[1]![0])).not.toHaveProperty('activityContext')
+  expect(h.stage.situationStatus.commits).toBe(1)
+})
 
-  it('a hanging then timed-out real-provider A request does not block B; OFF rejects its late return', async () => {
-    vi.useFakeTimers()
-    try {
-      const records: DesktopDiagnosticRecord[] = []
-      window.aislingDesktop!.desktopDiagnostics = { enabled: true, replyText: false }
-      window.aislingDesktop!.recordDesktopDiagnostic = r => records.push(r)
-      const { settings, stage, complete } = await prepareStage()
-      let finish!: (result: ChatCompletionResult) => void
-      complete.mockImplementation(request => request.maxOutputTokens
-        ? new Promise(resolve => { finish = resolve }) : Promise.resolve({ text: 'Immediate B reply' }))
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: true })
-      vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockResolvedValue({ context, scores: { shouldInterrupt: 0.1 } })
-      await stage.tickAutonomous(); await vi.advanceTimersByTimeAsync(10_000)
-      expect(stage.situationStatus.running).toBe(true)
-      stage.send('A normal new question'); await settle()
-      expect(stage.sending).toBe(false); expect(stage.messages.at(-1)!.content).toBe('Immediate B reply')
-      const b = records.find(r => r.type === 'p2-b-request-start')!, a = records.find(r => r.type === 'p2-a-update-start')!
-      expect(b).toMatchObject({ reason: 'no-ready-state', injected: false, activeAUpdateId: a.updateId })
-      await vi.advanceTimersByTimeAsync(15_000)
-      expect(stage.situationStatus.lastEvent).toBe('timeout')
-      const end = records.find(r => r.type === 'p2-a-update-end')!
-      expect(end).toMatchObject({ outcome: 'timeout', committed: false })
-      expect(Number(a.startedAt)).toBeLessThanOrEqual(Number(b.startedAt))
-      expect(Number(end.finishedAt)).toBeGreaterThan(Number(b.startedAt))
-      const request = complete.mock.calls.find(([r]) => !!r.maxOutputTokens)![0]
-      expect(request.signal!.aborted).toBe(true)
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: false })
-      finish({ text: '{}' }); await settle()
-      expect(stage.situationStatus.revision).toBe(0); expect(stage.situationStatus.running).toBe(false)
-    }
-    finally { vi.useRealTimers() }
-  })
+it('delivers valid speech when the model cites an unknown source', async () => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('deliver', shown.text, speech).replace('uia-current', 'image-current'))
+  await h.tick()
+  expect(h.stage.situationStatus.commits).toBe(0)
+  expect(h.speak).toHaveBeenCalledExactlyOnceWith(speech, expect.any(String))
+})
 
-  it('invalidates ready understanding when the desktop source becomes unavailable', async () => {
-    vi.useFakeTimers()
-    try {
-      const { settings, stage, complete } = await prepareStage()
-      complete.mockImplementation(async request => {
-        if (!request.maxOutputTokens) return { text: 'B reply' }
-        const input = JSON.parse(request.messages[1]!.content!), e = input.incoming[0]
-        return { text: JSON.stringify({ scope: input.scope, baseRevision: input.baseRevision, covered: [e.id],
-          claims: [{ kind: 'fact', text: 'Source reports a value', evidence: [{ id: e.id, version: e.version, quote: e.text }] }],
-          retracted: [], unknowns: [] }) }
-      })
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: true })
-      vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockResolvedValue({ context, scores: { shouldInterrupt: 0.1 } })
-      await stage.tickAutonomous(); await vi.advanceTimersByTimeAsync(1500)
-      expect(stage.situationStatus.revision).toBe(1)
-      vi.mocked(window.aislingDesktop!.readDesktopContext).mockResolvedValue({ enabled: true, available: false })
-      await stage.tickAutonomous()
-      expect(stage.situationStatus.revision).toBe(0); expect(stage.situationStatus.pending).toBe(0)
-      stage.send('解释当前页面'); await settle()
-      expect(JSON.stringify(complete.mock.calls.at(-1)![0])).not.toContain('[Short-term understanding]')
-      stage.$dispose()
-    }
-    finally { vi.useRealTimers() }
-  })
+it('commits valid activity when the delivered-text field is invalid', async () => {
+  const h = await setup({ activity: true })
+  h.decide.mockResolvedValueOnce(updated('deliver', shown.text, ' '))
+  await h.tick()
+  expect(h.stage.situationStatus.commits).toBe(1)
+  expect(h.speak).not.toHaveBeenCalled()
+  expect(h.stage.runtime.history).toEqual([])
+})
 
-  it('aborts the previous provider update and rejects its late result after a provider change', async () => {
-    vi.useFakeTimers()
-    try {
-      const { settings, stage, complete } = await prepareStage()
-      let finish!: (result: ChatCompletionResult) => void
-      complete.mockImplementation(() => new Promise(resolve => { finish = resolve }))
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: true })
-      vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockResolvedValue({ context, scores: { shouldInterrupt: 0.1 } })
-      await stage.tickAutonomous(); await vi.advanceTimersByTimeAsync(1500)
-      const request = complete.mock.calls[0]![0], input = JSON.parse(request.messages[1]!.content!), e = input.incoming[0]
-      const next = vi.fn(async () => ({ text: 'New provider reply' }))
-      settings.activeChatProvider = { id: 'next-provider', complete: next }
-      expect(request.signal!.aborted).toBe(true)
-      finish({ text: JSON.stringify({ scope: input.scope, baseRevision: input.baseRevision, covered: [e.id],
-        claims: [{ kind: 'fact', text: 'Old provider claim', evidence: [{ id: e.id, version: e.version, quote: e.text }] }],
-        retracted: [], unknowns: [] }) })
-      await settle()
-      expect(stage.situationStatus.revision).toBe(0); expect(stage.situationStatus.pending).toBe(0)
-      stage.send('解释当前页面'); await settle()
-      expect(next).toHaveBeenCalledOnce()
-      expect(JSON.stringify(next.mock.calls)).not.toContain('Old provider claim')
-      stage.$dispose()
-    }
-    finally { vi.useRealTimers() }
-  })
+it('keeps locally observed text usable in ordinary chat after NONE without extracting activity', async () => {
+  const h = await setup({ activity: true })
+  h.select.mockResolvedValue({ status: 'ok', choice: 'NONE' })
+  await h.tick()
+  expect(h.select).toHaveBeenCalledOnce()
+  expect(h.decide).not.toHaveBeenCalled()
+  expect(h.stage.situationStatus.commits).toBe(0)
+  await h.send('What is on my current screen?')
+  expect(h.select).toHaveBeenCalledOnce()
+  expect(h.requests).toHaveLength(1)
+  const activity = h.requests[0]!.messages.find(message => message.content.startsWith('[Short-term understanding]'))!
+  expect(JSON.parse(activity.content.split('\n').at(-1)!)).toMatchObject({ mode: 'observation-only', claims: [], observation: { excerpt: shown.text } })
+})
 
-  it.each(['failed', 'cancelled'] as const)('keeps injected revision trace when B is %s instead of delivered', async outcome => {
-    vi.useFakeTimers()
-    try {
-      const records: DesktopDiagnosticRecord[] = []
-      window.aislingDesktop!.desktopDiagnostics = { enabled: true, replyText: false }
-      window.aislingDesktop!.recordDesktopDiagnostic = r => records.push(r)
-      const { settings, stage, complete } = await prepareStage()
-      complete.mockImplementation(async request => {
-        if (!request.maxOutputTokens) return { text: 'Reply' }
-        const i = JSON.parse(request.messages[1]!.content!) as import('../runtime/situation-working-state').SituationInput
-        const e = i.incoming[0]!
-        return { text: JSON.stringify({ scope: i.scope, baseRevision: i.baseRevision, covered: i.incoming.map(e => e.id),
-          claims: [{ kind: 'fact', text: 'Source reports a definition', evidence: [{ id: e.id, version: e.version, quote: e.text }] }], retracted: [], unknowns: [] }) }
-      })
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, situationEnabled: true })
-      vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockResolvedValue({ context, scores: { shouldInterrupt: 0.1 } })
-      await stage.tickAutonomous(); await vi.advanceTimersByTimeAsync(10_000)
-      const a = records.find(r => r.type === 'p2-a-update-end')!
-      let finish!: (r: ChatCompletionResult) => void
-      if (outcome === 'failed') complete.mockRejectedValueOnce(new Error('Private provider error'))
-      else complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-      stage.sendStimulus(createAutonomousStimulus({ candidate: { id: 'c', objectId: 'o', source: 'foreground', change: 'appeared', snapshot: context, target: context.focus } }))
-      if (outcome === 'cancelled') { stage.send('/quiet'); finish({ text: 'Private cancelled reply' }) }
-      await settle()
-      expect(records.find(r => r.type === 'p2-b-context')).toMatchObject({ injected: true, updateId: a.updateId, revision: 1 })
-      expect(records.find(r => r.type === 'p2-b-request-end')).toMatchObject({ outcome: outcome === 'failed' ? 'failed' : 'returned' })
-      expect(records.find(r => r.type === 'p2-b-delivery')).toMatchObject({ delivered: false, updateId: a.updateId,
-        outcome: outcome === 'failed' ? 'generation-failed' : 'cancelled' })
-      expect(JSON.stringify(records.filter(r => r.type.startsWith('p2-')))).not.toContain('Private')
-      stage.newConversation()
-      stage.send('解释当前页面'); await settle()
-      const after = records.filter(r => r.type === 'p2-b-context').at(-1)!
-      expect(after).toMatchObject({ injected: false, reason: 'session-invalidated' })
-      expect(after.updateId).toBeUndefined()
-    }
-    finally { vi.useRealTimers() }
-  })
+it('rolls back native activation when persisting the setting fails', async () => {
+  const h = await setup()
+  await h.stage.setDesktopAwarenessEnabled(false)
+  vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => { throw new Error('storage failure') })
+  await expect(h.stage.setDesktopAwarenessEnabled(true)).rejects.toThrow('Could not save settings.')
+  expect(h.stage.autonomous.enabled).toBe(false)
+  expect(h.activate).toHaveBeenLastCalledWith(false)
+})
 
-  it('a failing diagnostic bridge cannot affect normal delivery', async () => {
-    window.aislingDesktop!.desktopDiagnostics = { enabled: true, replyText: false }
-    window.aislingDesktop!.recordDesktopDiagnostic = () => { throw new Error('disk unavailable') }
-    const { stage, complete } = await prepareStage()
-    stage.send('An ordinary question'); await settle()
-    expect(stage.sending).toBe(false); expect(complete).toHaveBeenCalledOnce()
-    expect(stage.messages.at(-1)?.content).toBe('A reply.')
-  })
+it('does not show a save or active observer when Electron returns a false write acknowledgement', async () => {
+  const h = await setup()
+  await h.stage.setDesktopAwarenessEnabled(false)
+  vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => false)
+  await expect(h.settings.saveDesktopAwareness({ ...h.settings.config.desktopAwareness, jevApiKey: 'unsaved' })).rejects.toThrow('Could not save settings.')
+  expect(h.settings.config.desktopAwareness.jevApiKey).toBe('')
+  await expect(h.stage.setDesktopAwarenessEnabled(true)).rejects.toThrow('Could not save settings.')
+  expect(h.settings.config.desktopAwareness.enabled).toBe(false)
+  expect(h.stage.autonomous.enabled).toBe(false)
+  expect(h.activate).toHaveBeenLastCalledWith(false)
+})
 
-  it.each([false, true])('binds successful delivery to the candidate with diagnostics enabled=%s', async enabled => {
-    const logs: DesktopDiagnosticRecord[] = []
-    window.aislingDesktop!.desktopDiagnostics = { enabled, replyText: false }
-    window.aislingDesktop!.recordDesktopDiagnostic = record => logs.push(record)
-    const { settings, stage, complete, speak, judgeEmotion } = await prepareStage()
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, replyHistoryEnabled: true })
-    await stage.tickAutonomous()
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    const candidate = stage.lastTurn!.stimulus.kind === 'autonomous' ? stage.lastTurn!.stimulus.candidate : undefined
-    expect(stage.autonomous.observations[0]).toMatchObject({ candidateId: candidate!.id, objectId: candidate!.objectId, status: 'handled', recentReply: { summary: 'A reply.' } })
-    expect(complete).toHaveBeenCalledOnce(); expect(speak).toHaveBeenCalledOnce(); expect(judgeEmotion).toHaveBeenCalledOnce()
-    expect(window.aislingDesktop!.readDesktopContext).toHaveBeenCalledOnce()
-    expect(window.aislingDesktop!.judgeDesktopContext).toHaveBeenCalledOnce()
-    if (!enabled) { expect(logs).toEqual([]); return }
-    const start = logs.find(log => log.type === 'chat-started')!, delivery = logs.find(log => log.type === 'delivery')!
-    expect(delivery).toMatchObject({ candidateId: candidate!.id, objectId: candidate!.objectId, judgmentId: start.judgmentId,
-      targetFingerprint: start.targetFingerprint,
-      sampleId: start.sampleId, turnId: start.turnId, replyHistoryWritten: true, replyTarget: 'unknown', intendedTarget: 'foreground' })
-    expect(JSON.stringify(logs)).not.toContain('A reply.')
-  })
+it('keeps collection independent of the optional Emotion key and reports native refusal', async () => {
+  const h = await setup()
+  expect(h.settings.config.desktopAwareness.jevApiKey).toBe('')
+  expect(h.stage.autonomous.enabled).toBe(true)
+  await h.stage.setDesktopAwarenessEnabled(false)
+  h.activate.mockResolvedValueOnce({ enabled: false, available: false, error: 'Could not start module.' })
+  await h.stage.setDesktopAwarenessEnabled(true)
+  expect(h.stage.autonomous.error).toBe('Could not start module.')
+  await h.tick()
+  expect(h.read).not.toHaveBeenCalled()
+})
 
-  it.each(['empty', 'failed', 'cancelled'] as const)('does not mark %s output successful', async outcome => {
-    const { settings, stage, complete } = await prepareStage()
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, replyHistoryEnabled: true })
-    let finish!: (result: ChatCompletionResult) => void
-    if (outcome === 'empty') complete.mockResolvedValueOnce({ text: ' ' })
-    else if (outcome === 'failed') complete.mockRejectedValueOnce(new Error('Failure'))
-    else complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    await stage.tickAutonomous()
-    if (outcome === 'cancelled') { stage.send('/quiet'); finish({ text: 'Revoked result' }) }
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(stage.autonomous.observations[0]).toMatchObject({ status: 'new', deliveredAt: null })
-    expect(stage.autonomous.observations[0]?.recentReply).toBeUndefined()
-  })
+it('remains unavailable without the native desktop bridge', async () => {
+  const h = await setup({ noBridge: true })
+  await h.stage.setDesktopAwarenessEnabled(true)
+  expect(h.stage.desktopAvailable).toBe(false)
+  expect(h.stage.autonomous.enabled).toBe(false)
+  expect(h.decide).not.toHaveBeenCalled()
+})
 
-  it('delivers an accepted article to its original candidate through a later window change', async () => {
-    const { settings, stage, complete } = await prepareStage()
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, replyHistoryEnabled: true })
-    let finish!: (result: ChatCompletionResult) => void
-    complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    await stage.tickAutonomous()
-    const original = stage.autonomous.observations[0]!
-    mockDesktop({ ...context, targetHwnd: '456', focus: { app: 'qq', title: 'QQ', text: 'Conversation' } })
-    await stage.tickAutonomous()
-    finish({ text: 'Article comment.' })
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(original.status).toBe('handled'); expect(original.recentReply?.summary).toBe('Article comment.')
-    expect(stage.autonomous.observations[1]?.status).toBe('new')
-    expect(stage.messages.at(-1)?.content).toBe('Article comment.')
-  })
+it('keeps policy and delivery working if diagnostics cannot write', async () => {
+  const h = await setup()
+  h.sink.mockImplementation(() => { throw new Error('diagnostics failure') })
+  h.decide.mockResolvedValueOnce(deliver())
+  await h.tick()
+  expect(h.speak).toHaveBeenCalledExactlyOnceWith(speech, expect.any(String))
+})
 
-  it('retires content versions seen during generation before a window return, while preserving a new webpage', async () => {
-    const { stage, complete, speak } = await prepareStage()
-    let finish!: (result: ChatCompletionResult) => void
-    complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    await stage.tickAutonomous()
-    const original = stage.autonomous.observations[0]!
-    const variation = { ...context, focus: { ...context.focus, text: 'const answer = 42\nPage variation' } }
-    for (const at of [3000, 5000]) {
-      time = at; mockDesktop({ ...variation, capturedAt: time }); await stage.tickAutonomous()
-    }
-    const pending = stage.autonomous.observations[1]!
-    expect(pending.status).toBe('new')
-    finish({ text: 'Original article comment.' })
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(original.status).toBe('handled'); expect(pending).toMatchObject({ status: 'superseded', deliveredAt: null })
-    time = 7000
-    mockDesktop({ ...context, capturedAt: time, targetHwnd: '456', focus: { app: 'qq', title: 'QQ', text: 'Conversation' } })
-    await stage.tickAutonomous()
-    time = 61000; mockDesktop({ ...variation, capturedAt: time }); await stage.tickAutonomous()
-    expect(stage.autonomous.decisions.at(-1)?.reason).toBe('foreground-superseded')
-    expect(complete).toHaveBeenCalledOnce(); expect(speak).toHaveBeenCalledOnce()
-    for (const at of [63000, 65000]) {
-      time = at; mockDesktop({ ...context, capturedAt: time, focus: { app: 'Code', title: 'New page', text: 'Different webpage' } })
-      await stage.tickAutonomous()
-    }
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(complete).toHaveBeenCalledTimes(2); expect(speak).toHaveBeenCalledTimes(2)
-    expect(stage.lastTurn?.stimulus).toMatchObject({ kind: 'autonomous', candidate: { objectId: original.objectId, target: { title: 'New page' } } })
-  })
+it('shows native health independently of saved intent and ignores an old choice after Kernel loss', async () => {
+  const h = await setup()
+  expect(h.stage.autonomous.health).toBe('starting')
+  let resolveChoice!: (result: AttentionResult) => void
+  h.select.mockImplementationOnce(() => new Promise(resolve => { resolveChoice = resolve }))
+  await h.sample()
+  expect(h.stage.autonomous.health).toBe('ready')
+  expect(h.select).toHaveBeenCalledOnce()
+  h.observerStatus({ enabled: true, available: false, health: 'unavailable', reason: 'kernel-timeout', revision: 5 })
+  h.observerStatus({ enabled: true, available: true, health: 'ready', revision: 4 })
+  expect(h.stage.autonomous.health).toBe('unavailable')
+  expect(h.settings.config.desktopAwareness.enabled).toBe(true)
+  expect(h.cancel).toHaveBeenCalledOnce()
+  resolveChoice({ status: 'ok', choice: 'c1' })
+  await h.settled()
+  expect(h.decide).not.toHaveBeenCalled()
+  h.observerStatus({ enabled: true, available: false, health: 'starting' })
+  await vi.advanceTimersByTimeAsync(1000)
+  await h.tick()
+  expect(h.stage.autonomous.health).toBe('ready')
+  expect(h.decide).toHaveBeenCalledOnce()
+})
 
-  it.each(['poll', 'delivery-check'] as const)('revokes stale A media at %s, keeping it out of display, history and speech', async detection => {
-    const { settings, stage, complete, speak, judgeEmotion } = await prepareStage()
-    let finish!: (result: ChatCompletionResult) => void
-    let partial!: (text: string) => void
-    settings.activeChatProvider = { id: 'stream', complete, stream: (_request, onText) => {
-      partial = onText; onText('A song partial')
-      return new Promise(resolve => { finish = resolve })
-    } }
-    const a = { ...context, capturedAt: 1000, focus: { app: 'player', title: 'A', text: 'Old lyric A' }, media: [{ app: 'player', title: 'A', artist: 'Artist' }] }
-    mockDesktop(a); await stage.tickAutonomous()
-    time = 3000; mockDesktop({ ...a, capturedAt: time }); await stage.tickAutonomous()
-    expect(stage.sending).toBe(true)
-    const candidate = stage.autonomous.observations[0]!
-    expect(candidate.source).toBe('media')
-    time = 5000; mockDesktop({ ...a, capturedAt: time, media: [{ app: 'player', title: 'B', artist: 'Artist' }] })
-    if (detection === 'poll') { await stage.tickAutonomous(); partial('Late A partial') }
-    finish({ text: 'A song final' })
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(candidate).toMatchObject({ status: 'new', deliveredAt: null })
-    expect(candidate.recentReply).toBeUndefined()
-    expect(JSON.stringify(stage.messages)).not.toContain('A song')
-    expect(JSON.stringify(stage.runtime.history)).not.toContain('A song')
-    expect(speak).not.toHaveBeenCalled(); expect(judgeEmotion).not.toHaveBeenCalled()
-    expect(stage.autonomous.decisions.some(decision => decision.reason === 'media-changed')).toBe(true)
-  })
-
-  it('generates B using only the B candidate despite old lyrics and prior A chat', async () => {
-    const { stage, complete } = await prepareStage()
-    stage.send('We discussed song A before.')
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    complete.mockClear()
-    const b = { ...context, capturedAt: 1000, focus: { app: 'player', title: 'A', text: 'Old lyric A' }, media: [{ app: 'player', title: 'B', artist: 'Artist' }] }
-    mockDesktop(b); await stage.tickAutonomous()
-    time = 3000; mockDesktop({ ...b, capturedAt: time }); await stage.tickAutonomous()
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    const prompt = JSON.stringify(complete.mock.calls[0]![0])
-    expect(prompt).toContain('B'); expect(prompt).not.toContain('Old lyric A'); expect(prompt).not.toContain('We discussed song A')
-    expect(stage.autonomous.observations[0]).toMatchObject({ source: 'media', status: 'handled' })
-    expect(window.aislingDesktop!.readDesktopContext).toHaveBeenCalledTimes(4)
-  })
-  it('shares an in-flight poll with final media validation instead of falsely cancelling the same song', async () => {
-    const { stage, complete, speak } = await prepareStage()
-    let finish!: (result: ChatCompletionResult) => void
-    complete.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    const a = { ...context, capturedAt: 1000, focus: { app: 'player', title: 'A', text: 'Lyrics' }, media: [{ app: 'player', title: 'A', artist: 'Artist' }] }
-    mockDesktop(a); await stage.tickAutonomous()
-    time = 3000; mockDesktop({ ...a, capturedAt: time }); await stage.tickAutonomous()
-    expect(window.aislingDesktop!.readDesktopContext).toHaveBeenCalledTimes(3)
-    let capture!: (result: DesktopObserverStatus) => void
-    vi.mocked(window.aislingDesktop!.readDesktopContext).mockImplementationOnce(() => new Promise(resolve => { capture = resolve }))
-    time = 5000
-    const polling = stage.tickAutonomous()
-    await vi.waitFor(() => expect(window.aislingDesktop!.readDesktopContext).toHaveBeenCalledTimes(4))
-    finish({ text: 'The same song reply.' })
-    await settle()
-    expect(window.aislingDesktop!.readDesktopContext).toHaveBeenCalledTimes(4)
-    capture({ enabled: true, available: true, context: { ...a, capturedAt: time, textFingerprint: fingerprint(a.focus.text) } })
-    await polling
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(stage.messages.at(-1)?.content).toBe('The same song reply.')
-    expect(stage.autonomous.observations[0]?.status).toBe('handled')
-    expect(speak).toHaveBeenCalledOnce()
-  })
-
-  it('quiet blocks new autonomous turns while ordinary questions still use chat, speech and emotion', async () => {
-    const { stage, complete, speak, judgeEmotion } = await prepareStage()
-    stage.send('暂时别主动打扰我')
-    expect(stage.autonomous.preference).toBe('quiet')
-    expect(complete).not.toHaveBeenCalled()
-    await stage.tickAutonomous()
-    stage.sendStimulus(createAutonomousStimulus({ candidate: { id: 'direct', objectId: 'direct', source: 'foreground', change: 'appeared',
-      target: context.focus, snapshot: { capturedAt: 1, targetHwnd: '123', sequence: 1 } } }))
-    expect(window.aislingDesktop!.readDesktopContext).not.toHaveBeenCalled()
-    expect(window.aislingDesktop!.judgeDesktopContext).not.toHaveBeenCalled()
-    expect(complete).not.toHaveBeenCalled()
-    expect(speak).not.toHaveBeenCalled()
-    expect(judgeEmotion).not.toHaveBeenCalled()
-
-    stage.send('解释一下事件循环')
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(complete).toHaveBeenCalledOnce()
-    expect(complete.mock.calls[0]![0].messages.at(-1)).toEqual({ role: 'user', content: '解释一下事件循环' })
-    expect(speak).toHaveBeenCalledWith('A reply.')
-    expect(judgeEmotion).toHaveBeenCalledOnce()
-    expect(stage.autonomous.preference).toBe('quiet')
-    stage.newConversation()
-    expect(stage.autonomous.preference).toBe('quiet')
-    await stage.tickAutonomous()
-    expect(complete).toHaveBeenCalledOnce()
-  })
-
-  it.each([['恢复正常交流', 'normal'], ['可以主动交流了', 'invited']] as const)('explicitly restores via %s and reuses the existing autonomous chain', async (command, preference) => {
-    const { stage, complete, speak } = await prepareStage()
-    stage.send('/quiet')
-    await stage.tickAutonomous()
-    stage.send(command)
-    expect(stage.autonomous.preference).toBe(preference)
-    expect(stage.autonomous.enabled).toBe(true)
-    expect(complete).not.toHaveBeenCalled()
-    await stage.tickAutonomous()
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(window.aislingDesktop!.judgeDesktopContext).toHaveBeenCalledOnce()
-    expect(complete).toHaveBeenCalledOnce()
-    expect(speak).toHaveBeenCalledOnce()
-    expect(stage.autonomous.decisions.at(-1)).toMatchObject({ source: 'desktop', preference, outcome: 'allowed', reason: 'output-delivered' })
-  })
-
-  it('normal questions and quoted commands do not alter invited intent', async () => {
-    const { stage, complete } = await prepareStage()
-    stage.send('/invited')
-    stage.send('请解释“暂时别主动打扰我”是什么意思')
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(complete).toHaveBeenCalledOnce()
-    expect(stage.autonomous.preference).toBe('invited')
-    expect(stage.runtime.history).toEqual(createLocalStorageConversationStore().get(stage.activeSessionId)!.messages)
-  })
-
-  it('keeps quiet across the awareness switch but resets preference when the renderer store is recreated', async () => {
-    const { stage } = await prepareStage()
-    stage.send('/quiet')
-    await stage.setDesktopAwarenessEnabled(false)
-    await stage.setDesktopAwarenessEnabled(true)
-    await stage.tickAutonomous()
-    expect(stage.autonomous.preference).toBe('quiet')
-    expect(window.aislingDesktop!.readDesktopContext).not.toHaveBeenCalled()
-    setActivePinia(createPinia())
-    const recreated = useStageStore()
-    expect(recreated.autonomous.preference).toBe('normal')
-    expect(recreated.runtime.history.some(message => message.content === '/quiet')).toBe(true)
-  })
-
-  it('quiet invalidates an in-flight Jev judgment without an extra chat call', async () => {
-    const { stage, complete } = await prepareStage()
-    mockDesktop(playingContext)
-    let finish!: (value: { context: DesktopActivitySnapshot; scores: { shouldInterrupt: number } }) => void
-    vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    const pending = stage.tickAutonomous()
-    await vi.waitFor(() => expect(window.aislingDesktop!.judgeDesktopContext).toHaveBeenCalledOnce())
-    stage.send('/quiet')
-    finish({ context: playingContext, scores: { shouldInterrupt: 1 } })
-    await pending
-    expect(complete).not.toHaveBeenCalled()
-    expect(stage.autonomous.pending).toBe(false)
-    expect(stage.autonomous.decisions.at(-1)).toMatchObject({ preference: 'quiet', outcome: 'blocked', reason: 'invalidated' })
-    expect(stage.autonomous.observations[0]).toMatchObject({ status: 'new', deliveredAt: null })
-  })
-
-  it.each(['completed', 'failed'] as const)('discards an already triggered autonomous stream ending %s, even after permission is restored', async (outcome) => {
-    const { settings, stage, complete, speak, judgeEmotion } = await prepareStage()
-    mockDesktop(playingContext)
-    let finish!: (result: ChatCompletionResult) => void
-    let fail!: (error: Error) => void
-    let emitText!: (text: string) => void
-    const stream = vi.fn((_request: ChatCompletionRequest, onText: (text: string) => void) => {
-      emitText = onText
-      onText('Stale partial')
-      return new Promise<ChatCompletionResult>((resolve, reject) => { finish = resolve; fail = reject })
-    })
-    settings.activeChatProvider = { id: 'stream', complete, stream }
-    await stage.tickAutonomous()
-    expect(stage.sending).toBe(true)
-    expect(stage.messages.at(-1)?.content).toBe('Stale partial')
-    stage.send('/quiet')
-    expect(stage.messages.some(message => message.content === 'Stale partial')).toBe(false)
-    stage.send('/invited')
-    emitText('Late partial')
-    if (outcome === 'completed') finish({ text: 'Stale final' })
-    else fail(new Error('Stale provider error'))
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(stream).toHaveBeenCalledOnce()
-    expect(complete).not.toHaveBeenCalled()
-    expect(speak).not.toHaveBeenCalled()
-    expect(judgeEmotion).not.toHaveBeenCalled()
-    expect(stage.lastTurn).toBeUndefined()
-    expect(stage.autonomous.observations[0]).toMatchObject({ status: 'new', deliveredAt: null })
-    expect(JSON.stringify(stage.messages)).not.toMatch(/Stale|Late partial/)
-    const persisted = createLocalStorageConversationStore().get(stage.activeSessionId)!.messages
-    expect(stage.runtime.history).toEqual(persisted)
-    expect(JSON.stringify(persisted)).not.toMatch(/Stale|Late partial/)
-    expect(stage.autonomous.decisions.some(decision => decision.reason === 'quiet-in-flight' && decision.preference === 'quiet')).toBe(true)
-    expect(stage.autonomous.decisions.at(-1)).toMatchObject({ preference: 'invited', outcome: 'blocked', reason: 'cancelled-output' })
-    expect(stage.autonomous.decisions.at(-1)?.stimulusId).toBe(stage.autonomous.decisions.find(decision => decision.reason === 'gate-passed')?.stimulusId)
-
-  })
-
-  it('a quiet command during an ordinary user reply does not cancel that reply or duplicate history', async () => {
-    const { settings, stage, complete, speak, judgeEmotion } = await prepareStage()
-    let finish!: (result: ChatCompletionResult) => void
-    const stream = vi.fn((_request: ChatCompletionRequest, onText: (text: string) => void) => {
-      onText('Answer partial')
-      return new Promise<ChatCompletionResult>(resolve => { finish = resolve })
-    })
-    settings.activeChatProvider = { id: 'stream', complete, stream }
-    stage.send('普通问题')
-    stage.send('/quiet')
-    finish({ text: 'Normal answer' })
-    await vi.waitFor(() => expect(stage.sending).toBe(false))
-    expect(stage.messages.some(message => message.content === 'Normal answer')).toBe(true)
-    expect(speak).toHaveBeenCalledWith('Normal answer')
-    expect(judgeEmotion).toHaveBeenCalledOnce()
-    expect(stage.autonomous.preference).toBe('quiet')
-    expect(stage.runtime.history.filter(message => message.content === '普通问题')).toHaveLength(1)
-    expect(stage.runtime.history.filter(message => message.content === '/quiet')).toHaveLength(1)
-    expect(stage.runtime.history).toEqual(createLocalStorageConversationStore().get(stage.activeSessionId)!.messages)
-    await stage.tickAutonomous()
-    expect(window.aislingDesktop!.readDesktopContext).not.toHaveBeenCalled()
-  })
-
-  it.each([true, false])('reuses chat, conversation, and speech when speech enabled=%s', async (speechEnabled) => {
-    const settings = useSettingsStore()
-    await settings.load()
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, jevApiKey: 'test-key' })
-    const complete = vi.fn(async (_request: ChatCompletionRequest) => ({ text: 'That answer looks suspiciously tidy.' }))
-    settings.activeChatProvider = { id: 'test', complete }
-    const synthesize = vi.fn(async () => ({ spoken: true }))
-    settings.activeSpeechProvider = speechEnabled ? { id: 'test-speech', synthesize } : undefined
-    const stage = useStageStore()
-
-    await stage.setDesktopAwarenessEnabled(true)
-    await stage.tickAutonomous()
-    await settle()
-
-    expect(stage.messages).toEqual([{ role: 'assistant', content: 'That answer looks suspiciously tidy.' }])
-    expect(stage.runtime.history.map(({ role, content }) => ({ role, content }))).toEqual(stage.messages)
-    const saved = createLocalStorageConversationStore().get(stage.activeSessionId)!.messages
-    expect(saved).toEqual(stage.runtime.history)
-    expect(saved[0]?.autonomousContext).toMatchObject({ source: 'foreground', deliveredAt: time, observedAt: context.capturedAt })
-    expect(synthesize).toHaveBeenCalledTimes(speechEnabled ? 1 : 0)
-    expect(settings.config.desktopAwareness.enabled).toBe(true)
-    expect(stage.lastTurn!.stimulus.kind).toBe('autonomous')
-    expect(complete.mock.calls[0]![0].messages.at(-2)!.content).toContain('const answer = 42')
-  })
-
-  it('stops immediately and invalidates an in-flight judge', async () => {
-    const settings = useSettingsStore()
-    await settings.load()
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, jevApiKey: 'test-key' })
-    const complete = vi.fn(async () => ({ text: 'Too late.' }))
-    settings.activeChatProvider = { id: 'test', complete }
-    const stage = useStageStore()
-    await stage.setDesktopAwarenessEnabled(true)
-
-    let resolve!: () => void
-    vi.mocked(window.aislingDesktop!.judgeDesktopContext).mockImplementationOnce(() => new Promise(done => {
-      resolve = () => done({ context, scores: { shouldInterrupt: 1 } })
-    }))
-    const pending = stage.tickAutonomous()
-    await vi.waitFor(() => expect(window.aislingDesktop!.judgeDesktopContext).toHaveBeenCalled())
-    const stopping = stage.setDesktopAwarenessEnabled(false)
-    expect(stage.autonomous.enabled).toBe(false)
-    resolve()
-    await Promise.all([pending, stopping])
-
-    expect(complete).not.toHaveBeenCalled()
-    expect(window.aislingDesktop!.setDesktopAwareness).toHaveBeenLastCalledWith(false)
-    expect(settings.config.desktopAwareness.enabled).toBe(false)
-  })
-
-  it('stays unavailable in browser-only mode without collecting', async () => {
-    window.aislingDesktop = undefined
-    setActivePinia(createPinia())
-    const settings = useSettingsStore()
-    await settings.load()
-    const stage = useStageStore()
-    await stage.setDesktopAwarenessEnabled(true)
-    await stage.tickAutonomous()
-    expect(stage.desktopBridgeState).toBe('unavailable')
-    expect(stage.autonomous.enabled).toBe(false)
-    expect(stage.autonomous.error).toContain('Electron')
-    expect(settings.config.desktopAwareness.enabled).toBe(false)
-  })
-
-  it('does not judge or reply when a desktop request returns unavailable', async () => {
-    const settings = useSettingsStore()
-    await settings.load()
-    await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, jevApiKey: 'test-key' })
-    const complete = vi.fn(async () => ({ text: 'Stale.' }))
-    settings.activeChatProvider = { id: 'test', complete }
-    const stage = useStageStore()
-    await stage.setDesktopAwarenessEnabled(true)
-    vi.mocked(window.aislingDesktop!.readDesktopContext).mockResolvedValue({
-      enabled: true, available: false, error: 'Desktop observer request timed out.',
-    })
-
-    await stage.tickAutonomous()
-
-    expect(window.aislingDesktop!.judgeDesktopContext).not.toHaveBeenCalled()
-    expect(complete).not.toHaveBeenCalled()
-    expect(stage.autonomous.error).toContain('timed out')
-    expect(stage.autonomous.pending).toBe(false)
-  })
+it('restores more than 200 prior utterances and provenance across sessions and restarts', async () => {
+  const h = await setup()
+  const store = createLocalStorageConversationStore()
+  const session = store.get(h.stage.activeSessionId)!
+  const candidate = { id: 'a', objectId: 'song-a', source: 'media' as const, change: 'appeared' as const,
+    snapshot: { capturedAt: 100, targetHwnd: '123', sequence: 1 }, target: { app: 'Player', title: 'Song A', artist: 'Public B' } }
+  const history: ConversationMessage[] = Array.from({ length: 210 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: '' + i }))
+  session.messages = [...history, { role: 'assistant', content: 'Song A comment', autonomousContext: createAutonomousContext(candidate, 200) }]
+  store.save(session); h.stage.switchSession(session.id)
+  expect(h.stage.runtime.history).toHaveLength(211)
+  h.stage.newConversation()
+  const newId = h.stage.activeSessionId
+  h.stage.switchSession(session.id)
+  const restartedPinia = createPinia(); piniaInstances.push(restartedPinia); setActivePinia(restartedPinia)
+  const restartedSettings = useSettingsStore(); await restartedSettings.load()
+  restartedSettings.activeChatProvider = h.provider
+  const restarted = useStageStore()
+  expect(restarted.activeSessionId).toBe(session.id)
+  expect(restarted.runtime.history[210]!.autonomousContext?.observedAt).toBe(100)
+  restarted.deleteSession(session.id)
+  expect(store.get(session.id)).toBeUndefined()
+  expect(restarted.activeSessionId).toBe(newId)
 })

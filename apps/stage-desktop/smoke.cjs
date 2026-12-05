@@ -4,23 +4,23 @@ process.env.AISLING_STAGE_URL = 'http://localhost:5174'
 process.env.TYPESAFE_API_KEY = 'smoke'
 const CANDIDATE_ONLY = process.argv.includes('--candidate')
 const NativeResponse = Response
-let judgeRequest
 let emotionRequest
 globalThis.fetch = async (_url, options) => {
   const request = JSON.parse(options.body)
-  // The emotion judge shares the endpoint; keep its request apart from the awareness judge's.
-  const isEmotion = 'emotion' in request.questions
-  if (isEmotion)
-    emotionRequest = request
-  else
-    judgeRequest = request
+  if (request.questions.select) {
+    const choice = request.state.candidates[0].id
+    return new NativeResponse(JSON.stringify({ answers: {
+      select: { type: 'choice', choice },
+      worthwhile: { type: 'noul', noul: 1 },
+      [`inclination_${choice}`]: { type: 'score', score: 1 },
+    } }), { headers: { 'Content-Type': 'application/json' } })
+  }
+  emotionRequest = request
   return new NativeResponse(JSON.stringify({
-  answers: isEmotion
-    ? {
-        emotion: { type: 'choice', choice: 'joy', confidence: 0.9, probabilities: {} },
-        intensity: { type: 'score', score: 2, confidence: 0.9, probabilities: {} },
-      }
-    : { should_interrupt: { type: 'noul', noul: 0.9 } },
+    answers: {
+      emotion: { type: 'choice', choice: 'joy', confidence: 0.9, probabilities: {} },
+      intensity: { type: 'score', score: 2, confidence: 0.9, probabilities: {} },
+    },
   }), { status: 200, headers: { 'Content-Type': 'application/json' } })
 }
 
@@ -49,12 +49,16 @@ const timeout = setTimeout(() => { console.error('Desktop smoke timed out'); app
     const stage = useStageStore()
     const settings = useSettingsStore()
     await settings.load()
+    await settings.saveConsciousness({
+      providerType: 'openai-compatible', baseUrl: 'https://example.invalid/v1', apiKey: 'smoke', model: 'smoke-model', temperature: 1.1,
+    })
+    await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
     await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, jevApiKey: 'smoke', cooldownSeconds: 15 })
     const initiallyOff = !(await window.aislingDesktop.readDesktopContext()).enabled
     const calls = []
     settings.activeChatProvider = { id: 'smoke', complete: async request => {
       calls.push(request)
-      return { text: 'That window has opinions. (smoke)' }
+      return { text: JSON.stringify({ decision: 'deliver', text: 'That window has opinions. (smoke)' }) }
     } }
     await stage.setDesktopAwarenessEnabled(true)
     let native
@@ -63,7 +67,7 @@ const timeout = setTimeout(() => { console.error('Desktop smoke timed out'); app
       if (native.available) break
       await new Promise(resolve => setTimeout(resolve, 500))
     }
-    for (let attempt = 0; attempt < 40 && !calls.length; attempt++)
+    for (let attempt = 0; attempt < 40 && stage.lastTurn?.stimulus.kind !== 'autonomous'; attempt++)
       await new Promise(resolve => setTimeout(resolve, 250))
     for (let i = 0; i < 20; i++) await Promise.resolve()
     if (${CANDIDATE_ONLY}) {
@@ -73,13 +77,10 @@ const timeout = setTimeout(() => { console.error('Desktop smoke timed out'); app
       return {
         nativeAvailable: native?.available,
         kind: stage.lastTurn?.stimulus.kind,
-        candidateId: delivered?.candidateId, handledStatus,
+        candidateId: delivered?.candidateId, handledStatus, calls: calls.length,
         stopped: !(await window.aislingDesktop.readDesktopContext()).enabled,
       }
     }
-    await settings.saveConsciousness({
-      providerType: 'openai-compatible', baseUrl: 'https://example.invalid/v1', apiKey: 'smoke', model: 'smoke-model', temperature: 1.1,
-    })
     // Temperature slider lives on the Consciousness page.
     await router.push('/settings/consciousness')
     let temperature
@@ -97,9 +98,9 @@ const timeout = setTimeout(() => { console.error('Desktop smoke timed out'); app
     if (!control) throw new Error('Desktop Awareness settings did not render at ' + location.pathname + ': ' + document.body.innerText.slice(0, 300))
     const uiOn = control?.querySelector('.module-toggle input[type=checkbox]')?.checked
     const cooldownSetting = control?.querySelector('[aria-label="Desktop Awareness cooldown"]')?.value
-    const shouldInterrupt = stage.autonomous.decisions.findLast(decision => decision.score !== undefined)?.score
+    const opportunity = JSON.parse(calls[0]?.messages[1]?.content ?? 'null')?.opportunity
     const firstKind = stage.lastTurn?.stimulus.kind
-    const hasContextPrompt = calls[0]?.messages.some(message => message.content?.includes('Response candidate'))
+    const hasContextPrompt = calls[0]?.messages.some(message => message.content?.includes('[Interaction policy]'))
     return {
       bridge: typeof window.aislingDesktop.readDesktopContext,
       nodeAccess: typeof window.require,
@@ -107,7 +108,7 @@ const timeout = setTimeout(() => { console.error('Desktop smoke timed out'); app
       nativeAvailable: native?.available,
       app: native?.context?.focus.app,
       uiOn,
-      shouldInterrupt,
+      opportunitySource: opportunity?.source, hasTarget: typeof opportunity?.target?.app === 'string',
       firstKind,
       hasContextPrompt,
       callCount: calls.length,
@@ -122,7 +123,7 @@ const timeout = setTimeout(() => { console.error('Desktop smoke timed out'); app
     assert.equal(result.kind, 'autonomous')
     assert.equal(result.handledStatus, 'handled')
     assert.equal(result.stopped, true)
-    assert.ok(judgeRequest.state.candidate?.target)
+    assert.equal(result.calls, 1)
     assert.equal(typeof result.candidateId, 'string')
     console.log(JSON.stringify({ ok: true, scope: 'candidate', ...result }))
     clearTimeout(timeout)
@@ -137,12 +138,8 @@ const timeout = setTimeout(() => { console.error('Desktop smoke timed out'); app
   assert.equal(result.nativeAvailable, true, 'Run on an unlocked interactive Windows desktop')
   assert.equal(Boolean(result.app), true)
   assert.equal(result.uiOn, true)
-  assert.equal(result.shouldInterrupt, 0.9)
-  assert.deepEqual(Object.keys(judgeRequest.state), ['candidate', 'background'])
-  assert.equal(typeof judgeRequest.state.candidate.target.app, 'string')
-  assert.ok(['foreground', 'media'].includes(judgeRequest.state.candidate.source))
-  assert.deepEqual(Object.keys(judgeRequest.questions), ['should_interrupt'])
-  assert.equal(judgeRequest.questions.should_interrupt.type, 'noul')
+  assert.ok(['foreground', 'media'].includes(result.opportunitySource))
+  assert.equal(result.hasTarget, true)
   assert.equal(result.firstKind, 'autonomous')
   assert.equal(result.hasContextPrompt, true)
   assert.equal(result.callCount, 1)

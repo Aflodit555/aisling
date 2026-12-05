@@ -62,7 +62,16 @@ function normalizeMessages(messages: unknown[]): ConversationMessage[] {
       ...(message.toolCalls ? { toolCalls: message.toolCalls } : {}),
       ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
       ...(context ? { autonomousContext: context } : {}),
-      ...(message.role === 'assistant' && (message as ConversationMessage).noteDerived === true ? { noteDerived: true as const } : {}) }
+      ...((message.role === 'user' || message.role === 'assistant') && (message as ConversationMessage).environmentRequested === true
+        ? { environmentRequested: true as const } : {}),
+      ...(message.role === 'assistant' && (message as ConversationMessage).environmentRequested === true
+        && (message as ConversationMessage).environmentUnavailable === true ? { environmentUnavailable: true as const } : {}),
+      ...(message.role === 'user' && (message as ConversationMessage).environmentRequested === true
+        && (message as ConversationMessage).mediaRequested === true ? { mediaRequested: true as const } : {}),
+      ...(message.role === 'assistant' && (message as ConversationMessage).noteDerived === true ? { noteDerived: true as const } : {}),
+      ...(message.role === 'assistant' && (message as ConversationMessage).activityDerived === true ? { activityDerived: true as const } : {}),
+      ...(message.role === 'assistant' && (message as ConversationMessage).visualDerived === true ? { visualDerived: true as const } : {}),
+      ...(message.role === 'assistant' && (message as ConversationMessage).observationMemoryDerived === true ? { observationMemoryDerived: true as const } : {}) }
   })
 }
 

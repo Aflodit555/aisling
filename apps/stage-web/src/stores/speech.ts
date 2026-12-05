@@ -33,6 +33,8 @@ export const useSpeechStore = defineStore('speech', () => {
   const speaking = computed(() => phase.value === 'playing' || phase.value === 'draining')
 
   let sessionId = ''
+  let desktopRequestId: string | undefined
+  let playbackStarted = false
   let activePlayback: StreamingPlayback | undefined
   let activeActivity: AudioActivity | undefined
   let activeAbort: AbortController | undefined
@@ -40,6 +42,19 @@ export const useSpeechStore = defineStore('speech', () => {
   function log(session: string, message: string): void {
     if (import.meta.env.MODE === 'development')
       console.log(`[speech] ${session} ${message}`)
+  }
+
+  function diagnose(type: 'speech-start' | 'speech-playback' | 'speech-failed', requestId?: string, reason?: string): void {
+    if (!requestId || !window.aislingDesktop?.desktopDiagnostics?.enabled) return
+    try { window.aislingDesktop.recordDesktopDiagnostic?.({ type, at: Date.now(), requestId, reason }) }
+    catch { /* Diagnostics cannot interrupt playback. */ }
+  }
+
+  function startPlayback(): void {
+    phase.value = 'playing'
+    if (playbackStarted) return
+    playbackStarted = true
+    diagnose('speech-playback', desktopRequestId)
   }
 
   function disposeActiveActivity(): void {
@@ -62,6 +77,8 @@ export const useSpeechStore = defineStore('speech', () => {
     if (sessionId !== session)
       return
     log(session, `speech:end reason=${reason}`)
+    if (reason === 'error') diagnose('speech-failed', desktopRequestId, 'speech-error')
+    desktopRequestId = undefined
     sessionId = ''
     activeAbort?.abort()
     disposeActivePlayback()
@@ -69,20 +86,24 @@ export const useSpeechStore = defineStore('speech', () => {
     phase.value = reason === 'error' ? 'error' : 'idle'
   }
 
-  async function speak(text: string): Promise<void> {
+  async function speak(text: string, requestId?: string): Promise<void> {
     const provider = settings.activeSpeechProvider
-    if (!provider || !text.trim())
+    if (!provider || !text.trim()) {
+      if (!provider) diagnose('speech-failed', requestId, 'speech-unconfigured')
       return
+    }
 
     // A new speech replaces any in-flight session. This is not a full
     // interruption system, but a stale session must never leak into the new one.
     stop()
     sessionId = crypto.randomUUID()
+    desktopRequestId = requestId
     const session = sessionId
     const controller = new AbortController()
     activeAbort = controller
     phase.value = 'buffering'
     log(session, 'speech:start')
+    diagnose('speech-start', requestId)
 
     try {
       if (provider.stream) {
@@ -93,11 +114,9 @@ export const useSpeechStore = defineStore('speech', () => {
       if (sessionId !== session) return
       await runOneshot(session, provider, text, controller.signal)
     }
-    catch (error) {
+    catch {
       if (sessionId !== session)
         return
-      const message = error instanceof Error ? error.message : String(error)
-      log(session, `speech:error ${message}`)
       endSession(session, 'error')
     }
   }
@@ -116,6 +135,7 @@ export const useSpeechStore = defineStore('speech', () => {
           if (next === 'ended')
             return
           phase.value = next
+          if (next === 'playing') startPlayback()
           log(session, `speech:progress ${next}`)
         },
         onEnded(reason) {
@@ -124,10 +144,10 @@ export const useSpeechStore = defineStore('speech', () => {
           endSession(session, reason)
           settle()
         },
-        onError(error) {
+        onError() {
           if (sessionId !== session)
             return
-          log(session, `speech:error ${error.message}`)
+          log(session, 'speech:playback-error')
         },
       })
 
@@ -161,18 +181,17 @@ export const useSpeechStore = defineStore('speech', () => {
           log(session, 'provider finished')
           activePlayback?.complete()
         },
-        onError(error) {
+        onError() {
           if (sessionId !== session)
             return
-          log(session, `provider error: ${error.message}`)
+          log(session, 'speech:provider-error')
           endSession(session, 'error')
           settle()
         },
-      }).catch((error: unknown) => {
+      }).catch(() => {
         if (sessionId !== session)
           return
-        const message = error instanceof Error ? error.message : String(error)
-        log(session, `provider error: ${message}`)
+        log(session, 'speech:provider-error')
         endSession(session, 'error')
         settle()
       })
@@ -183,13 +202,13 @@ export const useSpeechStore = defineStore('speech', () => {
     if (provider.speaksDirectly) {
       // Native speech (speechSynthesis): the audible period is the synthesize
       // call itself and there is no audio element to analyse.
-      await provider.synthesize({ text, signal, onStart: () => {
+      const result = await provider.synthesize({ text, signal, onStart: () => {
         if (sessionId !== session) return
-        phase.value = 'playing'
+        startPlayback()
       } })
       if (sessionId !== session)
         return
-      endSession(session, 'completed')
+      endSession(session, result.spoken === true ? 'completed' : 'error')
       return
     }
 
@@ -201,7 +220,7 @@ export const useSpeechStore = defineStore('speech', () => {
       await playSpeechResult(result.audio, {
         onPlaying: () => {
           if (sessionId !== session) return
-          phase.value = 'playing'
+          startPlayback()
         },
         onWaiting: () => {
           if (sessionId !== session) return
@@ -218,9 +237,7 @@ export const useSpeechStore = defineStore('speech', () => {
       return
     }
 
-    // Provider reported it spoke without the capability flag — treat as finished.
-    phase.value = 'playing'
-    endSession(session, 'completed')
+    endSession(session, result.spoken === true ? 'completed' : 'error')
   }
 
   function readLevel(): number | undefined {
@@ -231,6 +248,8 @@ export const useSpeechStore = defineStore('speech', () => {
 
   function stop(): void {
     sessionId = ''
+    desktopRequestId = undefined
+    playbackStarted = false
     activeAbort?.abort()
     activeAbort = undefined
     disposeActivePlayback()

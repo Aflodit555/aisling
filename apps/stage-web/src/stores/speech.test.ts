@@ -76,3 +76,31 @@ it('does not start a stale one-shot fallback after replacement and exposes an er
   expect(speech.phase).toBe('error')
   speech.stop(); expect(speech.phase).toBe('idle')
 })
+
+it('correlates autonomous speech failures with the request without recording text or provider errors', async () => {
+  const { settings, speech } = fixture()
+  const record = vi.fn()
+  vi.stubGlobal('window', { aislingDesktop: { desktopDiagnostics: { enabled: true }, recordDesktopDiagnostic: record } })
+  settings.activeSpeechProvider = { id: 'fake', synthesize: async () => { throw new Error('private provider error') } }
+  await speech.speak('private spoken text', 'request')
+  expect(record.mock.calls.map(([event]) => event)).toEqual([
+    { type: 'speech-start', at: expect.any(Number), requestId: 'request', reason: undefined },
+    { type: 'speech-failed', at: expect.any(Number), requestId: 'request', reason: 'speech-error' },
+  ])
+})
+
+it('treats a resolved empty synthesis as a failure and can start actual playback on the next turn', async () => {
+  const { settings, speech } = fixture()
+  settings.activeSpeechProvider = { id: 'empty', synthesize: async () => ({}) }
+  await speech.speak('A public synthetic line.')
+  expect(speech.phase).toBe('error')
+  const record = vi.fn()
+  vi.stubGlobal('window', { aislingDesktop: { desktopDiagnostics: { enabled: true }, recordDesktopDiagnostic: record } })
+  settings.activeSpeechProvider = { id: 'native', speaksDirectly: true, synthesize: async request => {
+    request.onStart?.()
+    return { spoken: true }
+  } }
+  await speech.speak('A second public line.', 'request')
+  expect(record.mock.calls.map(([event]) => event.type)).toEqual(['speech-start', 'speech-playback'])
+  expect(speech.phase).toBe('idle')
+})

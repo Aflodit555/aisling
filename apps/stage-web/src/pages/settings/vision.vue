@@ -8,9 +8,9 @@ const settings = useSettingsStore()
 
 <template>
   <div class="settings-module">
-    <h2 class="page-title">{{ t('Vision') }}</h2>
-    <p class="page-sub">{{ t('Understand images and screenshots.') }}</p>
-    <ModuleToggle label="Enable vision" :enabled="settings.config.vision.enabled" :disabled="settings.moduleBusy.vision" :status="settings.moduleError.vision" @change="settings.setModuleEnabled('vision', $event)" />
+    <h2 class="page-title">{{ t('Vision fallback') }}</h2>
+    <p class="page-sub">{{ t('Understand uploads when the chat model cannot receive images.') }}</p>
+    <ModuleToggle label="Enable Vision fallback" :enabled="settings.config.vision.enabled" :disabled="settings.moduleBusy.vision" :status="settings.moduleError.vision" @change="settings.setModuleEnabled('vision', $event)" />
 
     <VisionForm />
   </div>

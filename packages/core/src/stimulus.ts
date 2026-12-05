@@ -67,11 +67,34 @@ export interface DesktopActivitySnapshot {
   readonly sequence: number | null
   /** SHA-256 of whitespace-normalized UIA text, computed by the desktop bridge. */
   readonly textFingerprint?: string
+  readonly sourceStamp?: string
+  readonly geometry?: string
+  readonly background?: true
   readonly idleSeconds: number
   readonly focus: DesktopFocusSnapshot
   readonly media: readonly DesktopMediaSnapshot[]
+  /** The native sample omitted a usable media list. An empty list may still be valid. */
+  readonly mediaUnavailable?: true
   readonly mic: readonly string[]
   readonly headphones: string
+}
+
+/** A bounded earlier sample of the same target. Its version is an opaque source-local identity. */
+export interface DesktopEvidenceSample {
+  readonly source: 'uia'
+  readonly snapshot: Pick<DesktopActivitySnapshot, 'capturedAt' | 'targetHwnd' | 'sequence' | 'sourceStamp' | 'geometry'>
+  readonly version: string
+  readonly excerpt: string
+  readonly truncated: boolean
+}
+
+/** Capture metadata only. Image bytes never belong to a stimulus or conversation. */
+export interface DesktopVisualEvidence {
+  readonly source: 'window-image'
+  readonly version: number
+  readonly snapshot: DesktopEvidenceSample['snapshot']
+  readonly width: number
+  readonly height: number
 }
 
 /** One snapshot-bound response opportunity with a single foreground or media target. */
@@ -79,8 +102,9 @@ export type DesktopCandidate = {
   readonly id: string
   readonly objectId: string
   readonly change: 'appeared' | 'content-changed' | 'track-changed' | 'idle'
-  readonly snapshot: Pick<DesktopActivitySnapshot, 'capturedAt' | 'targetHwnd' | 'sequence'>
-} & ({ readonly source: 'foreground'; readonly target: DesktopFocusSnapshot }
+  readonly snapshot: DesktopEvidenceSample['snapshot']
+} & ({ readonly source: 'foreground'; readonly target: DesktopFocusSnapshot; readonly earlierEvidence?: readonly DesktopEvidenceSample[];
+  readonly visual?: DesktopVisualEvidence; readonly background?: true; readonly textChanged?: boolean }
   | { readonly source: 'media'; readonly target: DesktopMediaSnapshot })
 
 export interface AutonomousStimulus extends StimulusBase<'autonomous'> {

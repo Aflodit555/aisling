@@ -86,7 +86,7 @@ function writeDesktopData(data){writeStore(data, storeFilePath(), true)}
 let registered = false
 
 /** @param {(event: Electron.IpcMainEvent) => boolean} trusted */
-function registerStorageIpc(trusted) {
+function registerStorageIpc(trusted, onConfigSaved = () => {}) {
   if (registered)
     return
   registered = true
@@ -118,6 +118,11 @@ function registerStorageIpc(trusted) {
     }
     catch {
       event.returnValue = false
+      return
+    }
+    if (key === 'aisling.config.v1') {
+      try { onConfigSaved() }
+      catch { console.warn('[desktop] Saved configuration notification failed.') }
     }
   })
 

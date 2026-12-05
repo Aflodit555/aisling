@@ -1,17 +1,27 @@
 # Desktop Awareness
 
-The active target/identity/cache/temporal design is [Desktop Situation Understanding P1](./desktop-situation.md). [Local diagnostics](./desktop-diagnostics.md) explains development flags and manual testing.
+Desktop Awareness is an opt-in feature of the Windows Electron app. It can answer explicit questions about a window, webpage or current playback. It can also use a selected desktop event to decide whether to speak up.
 
-[Phase-one Context](./context-phase-one.md) describes the shared session history, token window and bounded evidence attached only to delivered speech. Autonomous generation remains candidate-only; this is separate from Jev's optional target reply summaries.
+## Enable and disable
 
-Renderer polls every two seconds through preload/IPC. Kernel receives a stdin sequence and reports current foreground UIA plus system media, mic, idle and headphones; foreground hook only updates HWND. Main caps fields and rejects unavailable reads rather than substituting cached context. Native capture limits are unchanged.
+In **Settings → Desktop Awareness**, turn on **Enable desktop awareness**. Read the first-use agreement, check the confirmation box and select **Agree and enable**. Selecting **Not now** leaves the feature off. The app records consent and the chat route. Electron’s main process checks the agreement version, acceptance time and route before allowing collection. Changing the provider, endpoint or model can invalidate that consent. Old settings without current consent load with awareness off.
 
-A bounded target candidate reaches Jev (jev-latest, TypeSafe System One), then the existing Character Runtime/ChatProvider. Jev has a ten-second deadline and strict should_interrupt noul probability validation. Threshold remains 0.65. Quiet disables autonomous capture/judgment. Local duplicate, ready and busy gates run before Jev; threshold and configured cooldown run before generation. Normal user questions remain independent.
+The page also contains **TypeSafe / Jev API Key** and, under **Advanced settings**, **Autonomous delivery cooldown**. The cooldown defaults to 30 seconds and accepts values from 10 to 300 seconds. Disable the same switch to stop new collection and sharing from Desktop Awareness. This does not retract information already sent to a service.
 
-Cooldown defaults to 30 seconds (10–300 in settings), applies across sources/windows and starts at trigger and completion. Failed/empty/revoked results release reservation after cooldown. Same candidate is not permanently prohibited; finite retention and later idle episodes define reopening. Raw idle growth does not invalidate an equivalent judgment.
+## What it can observe
 
-Awareness is OFF by default. Browser Stage does not collect desktops. OFF aborts collection and an in-flight Jev request. Media requests are revalidated before Chat and delivery; foreground changes do not unconditionally cancel accepted replies.
+| Request | Evidence and limits |
+| --- | --- |
+| App window | Windows UI Automation text and, when available to an image-capable chat route, a JPEG of the verified target window. The app can use the last verified external window when focus moves to Aisling. It excludes its own windows and shell surfaces such as the taskbar. |
+| Webpage | Visible page content exposed through Windows UI Automation. If accessible page text is unavailable, the app can use a verified window image. |
+| Current music | Windows' current playing-session metadata. An absent, ambiguous or incomplete session can prevent identification. Contextual follow-ups can request a fresh reading. |
 
-Settings retain enabled/cooldownSeconds/jevApiKey/replyHistoryEnabled. The old history-consent key migrates once. Reply summaries are optional and bound to response targets, not to an unrelated foreground window. Default temperature remains 1.0, adjustable 0–2 and passed to the OpenAI-compatible request.
+A window must still satisfy the identity and freshness checks for the request. A closed or minimized window may be unavailable. Some apps do not expose readable content or produce usable window images. Observation is limited to the selected window and does not provide full-monitor capture or app control.
 
-Checks: pnpm -r run typecheck; pnpm test; pnpm build; node --test apps/stage-desktop/desktop-activity.test.cjs apps/stage-desktop/desktop-judge.test.cjs apps/stage-desktop/desktop-diagnostics.test.cjs. Optional native candidate smoke uses AISLING_DESKTOP_CANDIDATE_SMOKE=1 with production smoke and Mock model responses, requiring a stable accessible foreground or unambiguous media target.
+If fresh evidence cannot be verified, the Chat Provider can generate a brief reply explaining the limitation. When a provider call fails or times out, the request shows a temporary status. It does not turn earlier window or playback evidence into a current observation.
+
+## Local collection and model services
+
+Windows observations are collected and selected locally. Explicit observation uses the configured Chat Provider, bypassing the autonomous attention decision. Selected text, window images, playback information or short context can be sent when needed. Autonomous attention can send selected observations, including eligible visual evidence, to TypeSafe / Jev. An accepted opportunity can use the Chat Provider to generate a reply. Background window reading is disabled by the current defaults.
+
+For host setup and isolated testing, see the [Desktop host guide](desktop-host.md). The [earlier autonomous design](desktop-situation.md) and [diagnostics notes](desktop-diagnostics.md) describe historical implementation and checks.

@@ -1,6 +1,27 @@
 # Changelog
 
-## [0.4.0] — 2026-11-21
+## v0.4.0
+
+### Desktop Awareness integration
+
+- Answer questions about a verified Windows app window, the current webpage, or
+  current playback. Recover an eligible recent window after focus moves to
+  Aisling. Prefer accessible webpage text and use a fresh window image when
+  needed and supported. Recognize contextual follow-ups that ask about playback.
+- Require consent before enabling Desktop Awareness. Verify consent and the
+  selected chat route in Electron. Older settings without valid consent start
+  with awareness off. Keep the visible settings to the enable switch, Jev key
+  and adjustable cooldown.
+- Explain missing or stale observation evidence in chat when the configured
+  Provider can reply. Show a temporary status when the Provider cannot reply.
+- Stabilize Recall request tests with a controlled clock and use isolated
+  Worker copies for Desktop and history tests.
+
+Core, Stage and Desktop checks include isolated Windows Electron smoke tests.
+Real window handoff, capture quality, browser compatibility and remote model
+replies remain manual acceptance items. See [Desktop Awareness](docs/autonomous-speaking.md).
+
+The Memory baseline recorded on 2026-11-21 remains part of v0.4.0.
 
 ### Memory Architecture
 
@@ -44,7 +65,8 @@
 
 - Preserve independent backups and recovery tools; redact unpublished audit history
   while retaining engineering findings and all stage commits.
-- Integrate upstream Live2D gaze deceleration scale reuse without altering Memory.
+- Integrate upstream Live2D gaze deceleration scale reuse without altering Memory. Preserve the later upstream eye-blend reuse and
+  the documented mouth smoothing, expression fallback and parameter priorities.
 
 Engineering regressions do not establish long-term model, retrieval or semantic
 benefit. Installer/signing, new-machine Profile initialization and paid model

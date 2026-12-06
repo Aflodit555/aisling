@@ -484,6 +484,12 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
     return
   }
 
+  // Feed the host's real hit testing without sampling the user's pointer.
+  const primaryWorkArea = screen.getPrimaryDisplay().workArea
+  const outside = { x: primaryWorkArea.x, y: primaryWorkArea.y }
+  let cursor = outside
+  screen.getCursorScreenPoint = () => cursor
+
   // Route transitions need a visible renderer; the smoke starts with a hidden Stage window.
   enterDesktopMode()
   returnToStage()
@@ -579,9 +585,13 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
   }
   const contextId = await contents.executeJavaScript('window.__smokeContext = crypto.randomUUID()')
   for (let i = 0; i < 2; i++) {
+    cursor = outside
     enterDesktopMode()
     const floatingWindow = BaseWindow.getAllWindows().find(window => window !== win)
     assert.equal(floatingWindow?.isAlwaysOnTop(), true)
+    const { x, y } = floatingWindow.getContentBounds()
+    const outsideFloatingWindow = { x: x - 1, y }
+    cursor = outsideFloatingWindow
     assert.equal(await contents.executeJavaScript('window.aislingDesktop.getMode()'), 'desktop')
     assert.equal(await contents.executeJavaScript('document.querySelectorAll(".desktop-surface").length'), 1)
     assert.equal(await contents.executeJavaScript('window.__smokeContext'), contextId)
@@ -598,10 +608,8 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       return canvas.getBoundingClientRect().height > presence.getBoundingClientRect().height
     })()`), true, 'the complete model canvas must extend behind the desktop bottom edge')
     if (process.env.AISLING_LAYOUT_SMOKE === '1') {
-      const originalCursor = screen.getCursorScreenPoint
       const work = screen.getDisplayMatching(floatingWindow.getContentBounds()).workArea
-      let cursor = { x: work.x + work.width / 2, y: work.y + work.height / 2 }
-      screen.getCursorScreenPoint = () => cursor
+      cursor = { x: work.x + work.width / 2, y: work.y + work.height / 2 }
       try {
         for (const direction of [-1, 1]) {
           cursor = { ...cursor, x: work.x + work.width / 2 }
@@ -630,7 +638,7 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
           assert.ok(menu)
           assert.deepEqual(menu.options, { window: floatingWindow })
         }
-      } finally { screen.getCursorScreenPoint = originalCursor }
+      } finally { cursor = outside }
       console.log(JSON.stringify({ desktopLayout: 'passed', partialDrag: 'both edges', composer: '320px maximum' }))
       clearTimeout(timeout)
       win.destroy()
@@ -642,7 +650,17 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       writeFileSync(entryScreenshot, (await contents.capturePage()).toPNG())
       await new Promise(resolve => setTimeout(resolve, 600))
       assert.equal(await contents.executeJavaScript('!document.querySelector(".desktop-surface .speech-bubble:not([hidden]), .desktop-surface .desktop-composer")'), true)
-      contents.send('aisling:desktop-pointer', 'character')
+      const hitPoint = await contents.executeJavaScript(`(() => {
+        const hit = document.querySelector('.desktop-surface .character-hit')
+        if (!hit) return null
+        const bounds = hit.getBoundingClientRect()
+        const x = Math.round(bounds.x + bounds.width / 2)
+        const y = Math.round(bounds.y + bounds.height / 2)
+        return document.elementFromPoint(x, y)?.closest('.character-hit') === hit ? { x, y } : null
+      })()`)
+      assert.ok(hitPoint, 'the character must have a hittable hover point')
+      const bounds = floatingWindow.getContentBounds()
+      cursor = { x: bounds.x + hitPoint.x, y: bounds.y + hitPoint.y }
       await new Promise(resolve => setTimeout(resolve, 350))
       const desktopUi = await contents.executeJavaScript(`(async () => {
         const settings = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('settings')
@@ -669,8 +687,12 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       assert.equal(desktopUi.composerShown, true)
       assert.equal(desktopUi.composerWidth, 320)
       assert.match(desktopUi.reply, /desktop smoke/)
-      contents.send('aisling:desktop-pointer', 'none')
-      await new Promise(resolve => setTimeout(resolve, 350))
+      cursor = outsideFloatingWindow
+      // The host must sample the leave before the renderer starts its hide timer.
+      await contents.executeJavaScript(`(async () => {
+        for (let n = 0; n < 20 && document.querySelector('.desktop-composer'); n++)
+          await new Promise(resolve => setTimeout(resolve, 50))
+      })()`)
       assert.equal(await contents.executeJavaScript('!document.querySelector(".desktop-composer")'), true)
       assert.equal(await contents.executeJavaScript(`(() => {
         document.querySelector('.character-hit').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))

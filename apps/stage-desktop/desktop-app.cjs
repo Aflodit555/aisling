@@ -6,7 +6,10 @@ const { randomUUID } = require('node:crypto')
 const ICON_PATH = path.join(__dirname, 'assets', 'desktop-mode.png')
 const WINDOWS_ICON_PATH = path.join(__dirname, 'assets', 'desktop-mode.ico')
 const { createDesktopObserver } = require('./desktop-activity.cjs')
-const { createTypeSafeJudge, normalizeConversation, candidateForSnapshot, recentReplyForSnapshot } = require('./desktop-judge.cjs')
+const { createDesktopVisual } = require('./desktop-visual.cjs')
+const { createDesktopEvidence } = require('./desktop-evidence.cjs')
+const desktopPolicy = require('./desktop-awareness-policy.json')
+const { createTypeSafeJudge, normalizeConversation } = require('./desktop-judge.cjs')
 const {
   buildStageUrl,
   isBuiltRendererAvailable,
@@ -22,10 +25,14 @@ registerStageScheme()
 
 const DEFAULT_STAGE_URL = 'http://localhost:5174'
 const DEV_STAGE_ORIGINS = new Set([DEFAULT_STAGE_URL, 'http://127.0.0.1:5174'])
-const desktopObserver = createDesktopObserver()
+const desktopObserver = createDesktopObserver({ onStatus: observerStatusChanged, diagnostic: writeDesktopDiagnostic })
+const desktopVisual = createDesktopVisual()
+const desktopEvidence = createDesktopEvidence({ windows: desktopVisual, observer: desktopObserver,
+  config: () => ({ desktopAwareness: readDesktopAwarenessPolicy() }) })
 const semanticJudge = createTypeSafeJudge()
+/** @type {{ id:string, sender:number, controller:AbortController, epoch:number }|undefined} */
+let attentionRequest
 const desktopDiagnosticsEnabled = process.env.AISLING_DESKTOP_DIAGNOSTICS === '1'
-const desktopDiagnosticReplyText = process.env.AISLING_DESKTOP_DIAGNOSTICS_REPLY_TEXT === '1'
 const desktopDiagnosticFile = path.join(__dirname, '..', '..', '.local', 'desktop-awareness-diagnostics.jsonl')
 const desktopDiagnosticSession = desktopDiagnosticsEnabled ? randomUUID() : undefined
 /** @type {import('node:fs').WriteStream | undefined} */
@@ -33,59 +40,108 @@ let desktopDiagnosticStream
 let desktopDiagnosticFailed = false
 
 function desktopDiagnosticArguments() {
-  return desktopDiagnosticsEnabled ? ['--aisling-desktop-diagnostics',
-    ...(desktopDiagnosticReplyText ? ['--aisling-desktop-diagnostics-reply-text'] : [])] : []
+  return desktopDiagnosticsEnabled ? ['--aisling-desktop-diagnostics'] : []
 }
 
+const runtimeEvents = new Set(['kernel-start', 'kernel-ready', 'kernel-exit', 'sample-success', 'sample-failed',
+  'kernel-handshake', 'kernel-read-sent', 'kernel-packet-rejected', 'kernel-read-failed', 'kernel-clock-adjusted',
+  'source-register', 'source-rejected', 'registry-update', 'media-count', 'candidate-created', 'competition-skipped',
+  'attention-fetch', 'attention-result', 'attention-dispatch', 'attention-rejected', 'emotion-fetch', 'emotion-result',
+  'chat-fetch', 'chat-response', 'chat-parse-rejected', 'chat-result', 'activity-update', 'delivery-accepted', 'delivery-rejected', 'speech-start', 'speech-playback', 'speech-failed'])
+const runtimeCodes = new Set(['disabled', 'starting', 'ready', 'unavailable', 'stopping', 'kernel-start-failed',
+  'handoff-missing', 'handoff-expired', 'window-ineligible', 'shell-target', 'window-changed', 'window-sampling-failed', 'window-image-unusable', 'media-sample-unavailable',
+  'kernel-exited', 'kernel-io', 'kernel-timeout', 'kernel-not-running', 'kernel-read-busy', 'capture-deadline',
+  'kernel-invalid-packet', 'kernel-packet-future', 'kernel-packet-expired', 'kernel-sequence-mismatch', 'kernel-response-timeout', 'kernel-handshake-timeout',
+  'readback-unavailable', 'readback-target-mismatch', 'readback-before-request', 'readback-expired',
+  'pool-changed', 'content-ready', 'completion-limit', 'reasoning-only', 'missing-content', 'unsupported-content',
+  'response-json-error', 'response-shape-error', 'fetch-error', 'provider-error', 'stream-error',
+  'policy-tool-calls', 'policy-output-limit', 'policy-json', 'policy-shape', 'policy-text',
+  'activity-commit-error', 'stage-delivery-failed',
+  'invalid-sample', 'identity-unconfirmed', 'identity-unavailable', 'identity-not-foreground', 'identity-title-changed',
+  'identity-sample-replaced', 'identity-sample-expired', 'uia-present', 'uia-empty', 'candidate', 'foreground-stabilizing', 'foreground-unavailable',
+  'media-absent', 'media-metadata-unavailable', 'media-invalid-or-ambiguous', 'media-stable', 'media-stabilizing', 'media-ambiguous',
+  'attention-disabled', 'chat-permission', 'quiet', 'deduplicated', 'no-eligible-candidate', 'attention-budget',
+  'policy-in-flight', 'busy-or-unavailable', 'decision-budget', 'decision-spacing', 'competition-changed',
+  'missing-visual-evidence', 'frame-unavailable', 'attention-readback-stale', 'attention-visual-stale', 'attention-permission', 'background-permission',
+  'ok', 'none', 'invalid-choice', 'invalid-request', 'timeout', 'network-error', 'http-error', 'invalid-response',
+  'cancelled', 'unauthorized', 'stale-evidence', 'busy', 'bridge-error', 'deliver', 'model-defer', 'invalid-output',
+  'provider-failed', 'provider-timeout', 'committed', 'rejected', 'delivered', 'deadline', 'target-stale', 'environment-changed',
+  'visual-stale', 'context-stale', 'expression-suppressed', 'policy-or-validation-error', 'no-cognitive-gain',
+  'human-interaction', 'desktop-unavailable', 'provider-changed', 'history-setting', 'quiet-cognition-permission',
+  'visual-disabled', 'desktop-authorization', 'speech-error', 'speech-unconfigured', 'profile-in-use'])
+const awarenessFlags = ['enabled', 'visualEnabled', 'backgroundEnabled', 'attentionEnabled', 'attentionImagesEnabled',
+  'desktopChatEnabled', 'situationEnabled', 'policyReplyHistoryEnabled', 'quietCognitionEnabled']
+const environmentEvents = new Set(['environment-request', 'environment-sample', 'environment-evidence', 'environment-wire', 'environment-result'])
+const environmentStatuses = new Set(['unmatched', 'waiting-focus', 'frame-unavailable', 'unsupported-image-route',
+  'fetch-start', 'headers-received', 'failed', 'generation-failed', 'empty', 'not-delivered', 'unavailable-replied'])
+
 /** Local JSONL only. A broken diagnostic sink must not affect capture or models. */
-function writeDesktopDiagnostic(record) {
+function writeDesktopDiagnostic(record, identity = undefined) {
   if (!desktopDiagnosticsEnabled || desktopDiagnosticFailed || !record || typeof record.type !== 'string') return
   if (['chat-first-text', 'chat-tool-round', 'chat-provider-result'].includes(record.type)) return
   try {
-    // Whitelist excludes prompts, desktop bodies, conversation and credentials.
-    const keys = ['at', 'type', 'sampleId', 'judgmentId', 'judgmentSampleId', 'candidateId', 'objectId', 'candidateSource', 'targetFingerprint', 'change', 'intendedTarget', 'stimulusId', 'turnId',
-      'snapshot', 'checkedSnapshot', 'changedFields', 'initial', 'semanticChange',
-      'app', 'titleFingerprint', 'uiaLength', 'uiaFingerprint', 'mediaCount', 'mediaFingerprints', 'micActive',
-      'idleSeconds', 'observation', 'mode', 'historyRequested', 'historyIncluded',
-      'score', 'reason', 'outcome', 'enabled', 'preference', 'replyTarget', 'replyLength',
-      'replyFingerprint', 'delivered', 'replyHistoryWritten']
-    let safe = Object.fromEntries(keys.filter(key => record[key] !== undefined).map(key => [key, record[key]]))
+    let safe = { type: record.type }
+    if (identity && record.type === 'desktop-runtime-start') Object.assign(safe, identity)
+    else if (record.type === 'desktop-main-config' || record.type === 'desktop-renderer-config') {
+      safe.settings = Object.fromEntries([...awarenessFlags, 'chatAuthorized', 'attentionGranted', 'imagesGranted',
+        'visualGranted', 'backgroundGranted', 'runtimeEnabled', 'recipientBound'].filter(key => typeof record.settings?.[key] === 'boolean')
+        .map(key => [key, record.settings[key]]))
+      if (Number.isInteger(record.settings?.cooldownSeconds)) safe.settings.cooldownSeconds = record.settings.cooldownSeconds
+      if (['normal', 'quiet', 'invited'].includes(record.settings?.preference)) safe.settings.preference = record.settings.preference
+      if (runtimeCodes.has(record.status)) safe.status = record.status
+    } else if (environmentEvents.has(record.type)) {
+      for (const key of ['requestId', 'turnId']) {
+        if (typeof record[key] === 'string' && /^[a-f0-9-]{36}$/i.test(record[key])) safe[key] = record[key]
+      }
+      if (['foreground', 'current-page', 'media', 'recent-activity', 'unmatched'].includes(record.goal)) safe.goal = record.goal
+      if (['capture', 'delivery'].includes(record.phase)) safe.phase = record.phase
+      if (runtimeCodes.has(record.status) || environmentStatuses.has(record.status)) safe.status = record.status
+      if (runtimeCodes.has(record.reason)) safe.reason = record.reason
+      for (const key of ['notBefore', 'capturedAt', 'sequence', 'imageSequence', 'imageCapturedAt']) {
+        if (Number.isSafeInteger(record[key]) && record[key] > 0) safe[key] = record[key]
+      }
+      for (const [key, max] of Object.entries({ count: 12, imageCount: 1, imageBytes: 400_000, imageWidth: 1600,
+        imageHeight: 1200, httpStatus: 599, attachmentIndex: 0 })) {
+        if (Number.isSafeInteger(record[key]) && record[key] >= 0 && record[key] <= max) safe[key] = record[key]
+      }
+      for (const key of ['sourceVerified', 'uiaPresent', 'artistPresent', 'supportsImages', 'redirectBlocked', 'fromStageHandoff']) {
+        if (typeof record[key] === 'boolean') safe[key] = record[key]
+      }
+      for (const key of ['imageHash', 'sourceHash', 'mediaHash']) {
+        if (typeof record[key] === 'string' && /^[a-f0-9]{64}$/.test(record[key])) safe[key] = record[key]
+      }
+      if (record.imageMime === 'image/jpeg') safe.imageMime = record.imageMime
+    } else if (runtimeEvents.has(record.type)) {
+      if (typeof record.requestId === 'string' && /^[a-f0-9-]{36}$/i.test(record.requestId)) safe.requestId = record.requestId
+      const status = record.status ?? record.outcome
+      if (runtimeCodes.has(status)) safe.status = status
+      if (runtimeCodes.has(record.reason)) safe.reason = record.reason
+      if (['kernel-packet-rejected', 'kernel-clock-adjusted'].includes(record.type) && Number.isSafeInteger(record.durationMs) && record.durationMs >= 0
+        && record.durationMs <= 86400_000) safe.durationMs = record.durationMs
+      if ((record.type === 'media-count' || record.type === 'candidate-created') && Number.isInteger(record.count) && record.count >= 0 && record.count <= 12) safe.count = record.count
+    } else if (!['p2-b-context', 'p2-b-request-start', 'p2-b-request-end', 'p2-b-delivery', 'context-assembled'].includes(record.type)) return
     if (record.type.startsWith('p2-') || record.type === 'context-assembled') {
-      if (!['p2-a-update-start', 'p2-a-update-end', 'p2-a-settled', 'p2-a-http', 'p2-b-context', 'p2-b-request-start', 'p2-b-request-end', 'p2-b-delivery', 'context-assembled'].includes(record.type)) return
-      // P2/Context never accept raw scope strings, errors, prompts or content, even with reply-text opt-in.
+      if (!['p2-b-context', 'p2-b-request-start', 'p2-b-request-end', 'p2-b-delivery', 'context-assembled'].includes(record.type)) return
+      // Activity diagnostics accept metadata only, even with reply-text opt-in.
       safe = { type: record.type }
-      for (const key of ['updateId', 'scopeId', 'conversationId', 'turnId', 'activeAUpdateId']) {
+      for (const key of ['conversationId', 'turnId']) {
         if (typeof record[key] === 'string' && /^[a-f0-9-]{36}$/i.test(record[key])) safe[key] = record[key]
       }
       if (typeof record.requestId === 'string' && /^[a-f0-9-]{36}:\d+$/i.test(record.requestId)) safe.requestId = record.requestId
-      for (const key of ['startedAt', 'finishedAt', 'durationMs', 'previousRevision', 'revision', 'availableRevision',
-        'batchCount', 'observationCount', 'contextChars', 'round', 'aCalls', 'aCallsAtStart', 'aCallsDuringTurn', 'httpStatus',
-        'firstReceivedAt', 'lastReceivedAt', 'scheduledAt', 'queueDelayMs', 'snapshotToCommitMs', 'latestSnapshotToCommitMs',
-        'contentChars', 'reasoningChars', 'contentDeltaCount', 'reasoningDeltaCount', 'streamEventCount',
+      for (const key of ['startedAt', 'finishedAt', 'durationMs', 'revision', 'contextChars', 'round',
         'historyTokens', 'requiredTokens', 'selectedMessages', 'omittedMessages', 'basisCount']) {
         if (Number.isFinite(record[key]) && record[key] >= 0) safe[key] = record[key]
       }
-      for (const key of ['committed', 'usable', 'executorReturned', 'settled', 'injected', 'delivered', 'statePresent', 'abortRequested',
-        'doneReceived', 'unsupportedContent', 'recallIncluded']) {
+      for (const key of ['injected', 'delivered', 'statePresent', 'recallIncluded', 'noteIncluded', 'activityDerivedHistoryIncluded',
+        'activityObservationQuery', 'situationSelected']) {
         if (typeof record[key] === 'boolean') safe[key] = record[key]
       }
       if (typeof record.scopeMatched === 'boolean' || record.scopeMatched === 'unknown') safe.scopeMatched = record.scopeMatched
-      if (['stop', 'length', 'tool_calls', 'function_call', 'content_filter', 'other', 'unknown'].includes(record.finishReason)) safe.finishReason = record.finishReason
-      if (['empty-content', 'whitespace-only', 'markdown-fence', 'non-json-prefix', 'json-syntax', 'non-syntax-error'].includes(record.jsonParseFailure)) safe.jsonParseFailure = record.jsonParseFailure
-      if (['provider-enter', 'fetch-start', 'headers-received', 'response-json-start', 'response-json-end', 'response-json-failed',
-        'first-text', 'stream-end', 'result-ready', 'aborted', 'failed', 'model-json-start', 'model-json-end', 'model-json-failed'].includes(record.event)) safe.event = record.event
-      if (['provider', 'fetch', 'response-json', 'response-shape', 'stream', 'model-json'].includes(record.stage)) safe.stage = record.stage
-      if (['fetch-error', 'http-error', 'response-json-error', 'response-shape-error', 'stream-error', 'provider-error', 'model-json-error'].includes(record.errorKind)) safe.errorKind = record.errorKind
       if (['user-text', 'autonomous', 'visual', 'system'].includes(record.source)) safe.source = record.source
-      if (['updated', 'failed', 'timeout', 'cancelled', 'invalidated', 'validation-rejected', 'returned', 'delivered', 'empty', 'generation-failed', 'not-delivered'].includes(record.outcome)) safe.outcome = record.outcome
-      if (['committed', 'deadline', 'invalid-output', 'input-limit', 'executor-error', 'incompatible-result', 'disabled', 'disposed', 'reset',
-        'invalid-observation', 'scope-changed', 'stale-observation', 'provider-changed', 'session-invalidated', 'feature-disabled',
-        'no-ready-state', 'scope-unknown', 'state-expired', 'evidence-pending', 'target-mismatch',
-        'context-limit', 'context-error', 'context-unavailable', 'unsupported-source', 'injected', 'session-window', 'candidate-only'].includes(record.reason)) safe.reason = record.reason
-    }
-    if (desktopDiagnosticReplyText && record.type === 'delivery' && record.delivered === true && typeof record.replyText === 'string') {
-      safe.replyText = record.replyText.slice(0, 2000)
-      safe.replyTextTruncated = record.replyText.length > 2000 || record.replyTextTruncated === true
+      if (['delivered', 'empty', 'generation-failed', 'not-delivered', 'unavailable-replied'].includes(record.outcome)) safe.outcome = record.outcome
+      if (['stale-observation', 'feature-disabled', 'scope-unknown', 'target-mismatch',
+        'context-limit', 'context-budget', 'context-stale', 'context-error', 'context-unavailable', 'unsupported-source',
+        'injected', 'session-window', 'candidate-only', 'observation-only'].includes(record.reason)) safe.reason = record.reason
     }
     const line = JSON.stringify({ ...safe, at: Number.isFinite(record.at) ? record.at : Date.now(), sessionId: desktopDiagnosticSession })
     if (line.length > 16000) return
@@ -98,14 +154,12 @@ function writeDesktopDiagnostic(record) {
       })
       console.log(`[desktop-awareness] diagnostics: ${desktopDiagnosticFile}`)
       desktopDiagnosticStream.write(`${JSON.stringify({ at: Date.now(), type: 'diagnostics-started', sessionId: desktopDiagnosticSession,
-        schema: 'desktop-candidate-v1', replyTextEnabled: desktopDiagnosticReplyText })}\n`)
+        schema: 'desktop-runtime-v2' })}\n`)
     }
-    desktopDiagnosticStream.write(`${line}\n`)
+    if (desktopDiagnosticStream.writableLength < 65536 || desktopDiagnosticStream.writableLength === undefined) desktopDiagnosticStream.write(`${line}\n`)
   }
   catch { desktopDiagnosticFailed = true }
 }
-/** @type {AbortController | undefined} */
-let judgeAbort
 /** @type {AbortController | undefined} */
 let emotionAbort
 
@@ -124,12 +178,6 @@ function resolveJevApiKey() {
   if (typeof saved === 'string' && saved.trim())
     return saved.trim()
   return process.env.TYPESAFE_API_KEY || ''
-}
-
-function isReplyHistoryEnabled() {
-  const awareness = readStoredConfig()?.desktopAwareness
-  return Boolean(awareness && typeof awareness === 'object'
-    && /** @type {Record<string, unknown>} */ (awareness).replyHistoryEnabled === true)
 }
 
 // Matches the renderer's paper/ink --bg so the window does not flash before the Stage paints.
@@ -318,10 +366,10 @@ function registerAppDiagnostics(diagnostics, deferQuit) {
     app.quit()
   })
   app.on('before-quit', event => {
-    if (deferQuit?.(event)) return
     quitting = true
     stopDesktopPointer()
     stopDesktopAwareness()
+    if (deferQuit?.(event)) return
     if (stageView && !stageView.webContents.isDestroyed())
       stageView.webContents.close()
   })
@@ -444,10 +492,55 @@ function refreshWindowMenu() {
   ]))
 }
 
+function stopEvidence() {
+  attentionRequest?.controller.abort()
+  desktopEvidence.permissions(false)
+  desktopEvidence.reset()
+}
+
+function observerStatusChanged(status) {
+  if (status.health === 'unavailable' || status.health === 'stopping' || status.health === 'disabled') stopEvidence()
+  if (status.health === 'starting' && status.enabled && !quitting) desktopEvidence.permissions(true)
+  try {
+    const contents = stageView?.webContents
+    if (contents && !contents.isDestroyed()) contents.send('aisling:desktop-awareness:status', status)
+  } catch { /* A replaced Stage receives status when it reattaches. */ }
+}
+
+function desktopMainConfig(grant) {
+  if (!desktopDiagnosticsEnabled) return
+  const saved = readDesktopAwarenessPolicy()
+  const runtime = desktopObserver.status()
+  writeDesktopDiagnostic({ type: 'desktop-main-config', status: runtime.health, settings: {
+    ...Object.fromEntries(awarenessFlags.map(key => [key, saved?.[key] === true])),
+    cooldownSeconds: saved?.cooldownSeconds ?? 30, recipientBound: Boolean(saved?.desktopChatRecipient),
+    runtimeEnabled: runtime.enabled, visualGranted: grant.visual, backgroundGranted: grant.background,
+    attentionGranted: grant.attention && !!resolveJevApiKey(), imagesGranted: grant.images && !!resolveJevApiKey(),
+  } })
+}
+
 function stopDesktopAwareness() {
-  judgeAbort?.abort()
-  judgeAbort = undefined
+  stopEvidence()
   desktopObserver.stop()
+}
+
+function readDesktopAwarenessPolicy(config = readStoredConfig()) {
+  const { desktopAwareness: awareness, consciousness: route } = /** @type {any} */ (config ?? {})
+  const disabled = { enabled: false, cooldownSeconds: awareness?.cooldownSeconds, desktopChatEnabled: false, desktopChatRecipient: '' }
+  const consent = awareness?.consent
+  if (consent?.agreed !== true || consent.version !== desktopPolicy.version
+    || !Number.isSafeInteger(consent.acceptedAt) || consent.acceptedAt <= 0 || consent.acceptedAt > Date.now()) return disabled
+  let recipient = ''
+  try {
+    const url = new URL(route.baseUrl.trim()), model = route.model.trim()
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && model) {
+      const identity = JSON.stringify([route.providerType, url.origin + url.pathname.replace(/\/+$/, ''), model])
+      if (identity.length <= 2048) recipient = identity
+    }
+  } catch { /* Local consent may be granted without configuring Chat. */ }
+  if (consent.recipient !== recipient) return disabled
+  return { ...desktopPolicy.defaults, enabled: awareness.enabled === true, jevApiKey: awareness.jevApiKey,
+    cooldownSeconds: awareness.cooldownSeconds, desktopChatEnabled: !!recipient, desktopChatRecipient: recipient }
 }
 
 /**
@@ -492,6 +585,11 @@ async function createWindow(options = {}) {
   refreshWindowMenu()
   const contents = stageView.webContents
   diagnostic(diagnostics, 'Stage window created')
+  contents.on('did-start-navigation', details => {
+    if (details.isMainFrame && !details.isSameDocument) stopDesktopAwareness()
+  })
+  contents.on('render-process-gone', stopDesktopAwareness)
+  contents.once('destroyed', stopDesktopAwareness)
 
   if (options.noteV2) {
     contents.on('did-start-navigation', details => {
@@ -603,8 +701,23 @@ async function startDesktop(options = {}) {
   if (options.noteOnlyForNewProfiles) configureDevProfile()
   if (fs.existsSync(path.join(app.getPath('userData'), 'memory-maintenance.v1.json'))) throw new Error('memory-maintenance-active')
   const { assertMemoryAuthority, canStartNoteV2, readMigration } = require('./memory-authority.cjs')
-  if (!app.requestSingleInstanceLock())
-    throw new Error('Memory requires exclusive profile access')
+  const locked = app.requestSingleInstanceLock()
+  if (desktopDiagnosticsEnabled) {
+    const renderer = new URL(target.url)
+    renderer.search = ''
+    renderer.hash = ''
+    const userData = app.getPath('userData')
+    const gitHead = process.env.AISLING_WORKSPACE_HEAD
+    writeDesktopDiagnostic({ type: 'desktop-runtime-start' }, {
+      workspaceRoot: path.resolve(__dirname, '..', '..'),
+      gitHead: /^[0-9a-f]{40,64}$/i.test(gitHead ?? '') ? gitHead : undefined,
+      pid: process.pid, parentPid: process.ppid, cwd: process.cwd(), appPath: app.getAppPath(),
+      rendererUrl: renderer.toString(), userData, configSource: path.join(userData, 'aisling-store.json'),
+      startedAt: Math.round(Date.now() - process.uptime() * 1000), status: locked ? 'starting' : 'profile-in-use',
+    })
+  }
+  if (!locked)
+    throw new Error('The Aisling Profile is already in use by another instance.')
   const { readUnifiedProfile, retiredFile } = require('./desktop-profile.cjs')
   if (fs.existsSync(path.join(app.getPath('userData'), retiredFile))) throw new Error('retired-memory-profile')
   const unified = readUnifiedProfile(app.getPath('userData'))
@@ -688,7 +801,12 @@ async function startDesktop(options = {}) {
       && event.senderFrame
       && event.senderFrame === stageView.webContents.mainFrame
       && stageOriginOf(event.senderFrame.url) === allowedOrigin)
-    registerStorageIpc(trusted)
+    registerStorageIpc(trusted, () => {
+      if (desktopObserver.status().enabled && !readDesktopAwarenessPolicy().enabled) stopDesktopAwareness()
+      const grant = desktopEvidence.permissions()
+      desktopMainConfig(grant)
+      if (attentionRequest && attentionRequest.epoch !== grant.attentionEpoch) attentionRequest.controller.abort()
+    })
     if (noteFormation) {
       ipcMain.handle('aisling:note-recall:snapshot', event => {
         if (!trusted(event) || !noteFormation) throw new Error('Untrusted Note Recall request')
@@ -817,59 +935,96 @@ async function startDesktop(options = {}) {
     ipcMain.handle('aisling:desktop-awareness:set', (event, enabled) => {
       if (!trusted(event) || typeof enabled !== 'boolean')
         throw new Error('Untrusted desktop awareness request')
-      if (!enabled) {
-        stopDesktopAwareness()
-        return desktopObserver.status()
-      }
-      return desktopObserver.start()
+      if (!enabled || quitting || !readDesktopAwarenessPolicy().enabled) stopDesktopAwareness()
+      else desktopObserver.start()
+      const { context: _context, ...status } = desktopObserver.status()
+      desktopMainConfig(desktopEvidence.permissions(status.enabled && !quitting && status.health !== 'unavailable'))
+      return status
     })
-    ipcMain.handle('aisling:desktop-awareness:read', async (event) => {
+    ipcMain.handle('aisling:desktop-awareness:read', async (event, windowRequest) => {
       if (!trusted(event))
         throw new Error('Untrusted desktop awareness request')
-      const current = desktopObserver.status()
-      if (!current.enabled)
-        return { ...current, available: false, context: undefined }
+      if (windowRequest !== undefined) {
+        const { requestId, page, image } = windowRequest ?? {}
+        if (quitting || typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId)
+          || typeof page !== 'boolean' || typeof image !== 'boolean') return
+        const result = await desktopEvidence.observeWindow(requestId, page, image)
+        return trusted(event) ? result : undefined
+      }
+      const { context: _context, ...current } = desktopObserver.status()
+      const requestId = desktopDiagnosticsEnabled ? randomUUID() : undefined
+      if (quitting || !current.enabled || current.health === 'unavailable' || current.health === 'stopping') {
+        if (current.enabled) writeDesktopDiagnostic({ type: 'sample-failed', requestId, reason: current.reason, status: current.health })
+        return { ...current, requestId, available: false }
+      }
+      const { epoch, local } = desktopEvidence.permissions()
+      if (!local) return { ...current, available: false }
       try {
         const context = await desktopObserver.request()
-        return { enabled: desktopObserver.status().enabled, available: true, context, error: '' }
+        writeDesktopDiagnostic({ type: 'sample-success', requestId, status: 'ready',
+          reason: context.focus.text.trim() ? 'uia-present' : 'uia-empty' })
+        let identityFailure = 'identity-unconfirmed'
+        const observation = await desktopEvidence.register(context, reason => { identityFailure = reason }, epoch)
+        const { context: _latest, ...status } = desktopObserver.status()
+        // register refreshes permissions after identity; check the in-memory epoch before delivery.
+        if (!trusted(event) || !observation || !desktopEvidence.isLocalCurrent(epoch)) {
+          writeDesktopDiagnostic({ type: 'source-rejected', requestId, reason: 'stale-evidence' })
+          return { ...status, requestId, available: false }
+        }
+        writeDesktopDiagnostic(observation.sourceStamp ? { type: 'source-register', requestId, status: 'ok' }
+          : { type: 'source-rejected', requestId, reason: identityFailure })
+        return { ...status, requestId, available: true, context: observation }
       }
       catch (cause) {
-        // No fresh response for this read: never substitute the cached latest.
-        return { enabled: desktopObserver.status().enabled, available: false,
-          error: cause instanceof Error ? cause.message : String(cause) }
+        const { context: _latest, ...status } = desktopObserver.status()
+        const reason = runtimeCodes.has(cause?.message) ? cause.message : 'invalid-sample'
+        writeDesktopDiagnostic({ type: 'sample-failed', requestId, status: status.health, reason })
+        return { ...status, requestId, available: false }
       }
     })
-    ipcMain.handle('aisling:desktop-awareness:judge', async (event, request) => {
-      if (!trusted(event))
-        throw new Error('Untrusted desktop awareness request')
-      const snapshot = desktopObserver.status()
-      if (!snapshot.enabled || !snapshot.context)
-        throw new Error(snapshot.error || 'Desktop observer has no current context.')
-      const candidate = candidateForSnapshot(request, snapshot.context)
-      const recentReply = recentReplyForSnapshot(request, snapshot.context, isReplyHistoryEnabled())
+    ipcMain.handle('aisling:desktop-visual:set', (event, enabled) => {
+      if (!trusted(event) || typeof enabled !== 'boolean') throw new Error('Untrusted window image request')
+      if (!enabled) { stopEvidence(); return false }
+      return desktopEvidence.permissions(true).visual
+    })
+    ipcMain.handle('aisling:desktop-visual:read', async (event, stamp, ...extra) => {
+      if (!trusted(event)) throw new Error('Untrusted window image request')
+      if ((stamp !== undefined && typeof stamp !== 'string') || extra.length) return
+      const frame = await desktopEvidence.capture(stamp)
+      return trusted(event) ? frame : undefined
+    })
+    ipcMain.handle('aisling:desktop-evidence:grant', (event, enabled) => {
+      if (!trusted(event) || typeof enabled !== 'boolean') throw new Error('Untrusted desktop evidence request')
+      const grant = desktopEvidence.permissions(enabled)
+      desktopMainConfig(grant)
+      if (attentionRequest && attentionRequest.epoch !== grant.attentionEpoch) attentionRequest.controller.abort()
+      return { visual: grant.visual, background: grant.background, attention: grant.attention && !!resolveJevApiKey() }
+    })
+    ipcMain.handle('aisling:desktop-evidence:read', async (event, stamp) => {
+      if (!trusted(event)) throw new Error('Untrusted desktop evidence request')
+      const target = await desktopEvidence.read(stamp)
+      return trusted(event) ? target : undefined
+    })
+    ipcMain.handle('aisling:desktop-attention:cancel', (event, id) => {
+      if (trusted(event) && attentionRequest?.sender === event.sender.id && attentionRequest.id === id)
+        attentionRequest.controller.abort()
+    })
+    ipcMain.handle('aisling:desktop-attention:select', async (event, id, input) => {
+      if (!trusted(event) || typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id)) throw new Error('Untrusted desktop attention request')
+      if (attentionRequest) return { status: 'busy' }
+      const grant = desktopEvidence.permissions()
+      const request = desktopEvidence.validate(input)
+      if (!request) return { status: grant.attention ? 'stale-evidence' : 'unauthorized' }
       const apiKey = resolveJevApiKey()
-      if (!apiKey)
-        throw new Error('Desktop semantic judge unavailable: no Jev API Key configured.')
-      judgeAbort?.abort()
-      const abort = new AbortController()
-      judgeAbort = abort
+      if (!apiKey) return { status: 'unavailable' }
+      const slot = attentionRequest = { id, sender: event.sender.id, controller: new AbortController(), epoch: grant.attentionEpoch }
       try {
-        if (desktopDiagnosticsEnabled) {
-          const ids = request?.diagnostic
-          const validIds = ids && [ids.sampleId, ids.judgmentId].every(id => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id))
-          writeDesktopDiagnostic({ type: 'jev-call', mode: 'actual-call',
-            ...(validIds ? { sampleId: ids.sampleId, judgmentId: ids.judgmentId } : {}), candidateId: candidate.id, objectId: candidate.objectId,
-            candidateSource: candidate.source, change: candidate.change,
-            snapshot: { capturedAt: snapshot.context.capturedAt, targetHwnd: snapshot.context.targetHwnd, sequence: snapshot.context.sequence },
-            historyIncluded: Boolean(recentReply) })
-        }
-        return { context: snapshot.context, scores: await semanticJudge.judge(snapshot.context, abort.signal, apiKey, candidate, recentReply),
-          historyIncluded: Boolean(recentReply) }
-      }
-      finally {
-        if (judgeAbort === abort)
-          judgeAbort = undefined
-      }
+        const reply = await semanticJudge.judgeAttention(request, slot.controller.signal, apiKey,
+          () => writeDesktopDiagnostic({ type: 'attention-fetch', requestId: id }))
+        if (!trusted(event) || slot.epoch !== desktopEvidence.permissions().attentionEpoch) return { status: 'unauthorized' }
+        if (slot.controller.signal.aborted) return { status: 'cancelled' }
+        return desktopEvidence.project(input, reply, nativeImage)
+      } finally { if (attentionRequest === slot) attentionRequest = undefined }
     })
     ipcMain.handle('aisling:emotion:judge', async (event, conversation) => {
       if (!trusted(event))
@@ -881,16 +1036,18 @@ async function startDesktop(options = {}) {
       const apiKey = resolveJevApiKey()
       if (!apiKey)
         return null
-      // The desktop is only included while the user has Desktop Awareness on.
-      const snapshot = desktopObserver.status()
-      const desktop = snapshot.enabled ? snapshot.context : undefined
       emotionAbort?.abort()
       const abort = new AbortController()
+      const requestId = desktopDiagnosticsEnabled ? randomUUID() : undefined
       emotionAbort = abort
       try {
-        return await semanticJudge.judgeEmotion({ conversation: turns, desktop }, abort.signal, apiKey)
+        const reply = await semanticJudge.judgeEmotion({ conversation: turns }, abort.signal, apiKey,
+          () => writeDesktopDiagnostic({ type: 'emotion-fetch', requestId }))
+        writeDesktopDiagnostic({ type: 'emotion-result', requestId, status: 'ok' })
+        return reply
       }
       catch (error) {
+        writeDesktopDiagnostic({ type: 'emotion-result', requestId, status: abort.signal.aborted ? 'cancelled' : 'provider-failed' })
         // A newer reply superseded this request; its verdict is the one that matters.
         if (emotionAbort !== abort && abort.signal.aborted)
           return null

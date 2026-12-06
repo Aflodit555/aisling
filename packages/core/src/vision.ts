@@ -18,6 +18,7 @@ export interface ImageInput {
 export interface VisionRequest {
   readonly image: ImageInput
   readonly prompt?: string
+  readonly signal?: AbortSignal
 }
 
 export interface VisualObservation {

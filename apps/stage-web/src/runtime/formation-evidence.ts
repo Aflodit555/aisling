@@ -29,7 +29,7 @@ export async function withRelatedHistory(sessionId: string, current: FormationEv
       const messages = matching[0]!.messages.slice(start, first)
       // Keep the nearby window together; never skip a correction, unsafe text or a tool result inside it.
       if (messages.length && messages.every(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string'
-        && safeText(m.content) && !m.noteDerived && !m.toolCalls?.length && !m.toolCallId)) {
+        && safeText(m.content) && !m.environmentRequested && !m.noteDerived && !m.activityDerived && !m.visualDerived && !m.observationMemoryDerived && !m.toolCalls?.length && !m.toolCallId)) {
         const extra = await Promise.all(messages.map(async (message, i) => ({
           ref: await sourceRef(sessionId, start + i, message), message, scope: 'related-history' as const,
         })))
@@ -54,7 +54,7 @@ export async function withRelatedHistory(sessionId: string, current: FormationEv
       if (!matching.length || noteContext && matching.length !== 1) continue
       const session = matching[0]!
       if (noteContext && session.messages.some(m => !['user', 'assistant'].includes(m.role) || typeof m.content !== 'string'
-        || !safeText(m.content) || m.noteDerived || m.toolCalls?.length || m.toolCallId)) continue
+        || !safeText(m.content) || m.noteDerived || m.activityDerived || m.visualDerived || m.observationMemoryDerived || m.toolCalls?.length || m.toolCallId)) continue
       if (!group.some(r => { const message = session.messages[r.messageIndex]!; return message.role === 'user' && (noteContext || experience(message.content)) })) continue
       const extra = await Promise.all(group.map(async r => {
         const message = session.messages[r.messageIndex]!

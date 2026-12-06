@@ -1,22 +1,24 @@
 // Production loading smoke: no dev server. Loads the built renderer through the
 // `aisling://stage` custom scheme and verifies the renderer mounts, the desktop
 // bridge is present, and the file-backed storage bridge round-trips.
-const { app, BaseWindow, Menu, nativeImage, screen } = require('electron')
+const { app, BaseWindow, ipcMain, Menu, nativeImage, screen } = require('electron')
 const assert = require('node:assert/strict')
+const { createHash, randomUUID } = require('node:crypto')
 const path = require('node:path')
 const os = require('node:os')
 const { writeFileSync, mkdtempSync, readFileSync, existsSync } = require('node:fs')
-const candidateJudgeRequests = []
-if (process.env.AISLING_DESKTOP_CANDIDATE_SMOKE === '1') {
-  globalThis.fetch = async (_url, options) => {
-    const request = JSON.parse(options.body)
-    const emotion = 'emotion' in request.questions
-    if (!emotion) candidateJudgeRequests.push(request)
-    return new Response(JSON.stringify({ answers: emotion
-      ? { emotion: { type: 'choice', choice: 'joy', confidence: 0.9 }, intensity: { type: 'score', score: 1 } }
-      : { should_interrupt: { type: 'noul', noul: 0.9 } } }))
-  }
-}
+const seedSpeech = `function seedSpeech(stage, sessionId, turn) {
+  const storage = window.aislingDesktop.storage
+  const store = JSON.parse(storage.getItem('aisling.conversations.v1'))
+  const { candidate } = turn.stimulus
+  const deliveredAt = Date.now()
+  store.sessions.find(s => s.id === sessionId).messages.push({ role: 'assistant', content: turn.output.text, createdAt: deliveredAt,
+    autonomousContext: { source: candidate.source, change: candidate.change, candidateId: candidate.id, objectId: candidate.objectId,
+      observedAt: candidate.snapshot.capturedAt, deliveredAt, app: candidate.target.app, title: candidate.target.title,
+      excerpt: candidate.target.text.slice(0, 240) } })
+  storage.setItem('aisling.conversations.v1', JSON.stringify(store))
+  stage.switchSession(sessionId)
+}`
 const { startDesktop, enterDesktopMode, returnToStage } = require('./desktop-app.cjs')
 
 // The smoke runs hidden and may execute without a compositor/GPU; keep it
@@ -30,6 +32,16 @@ app.setPath('userData', mkdtempSync(path.join(os.tmpdir(), 'aisling-desktop-prod
 const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out'); app.exit(1) }, 45000)
 
 ;(async () => {
+  // Pixel truth: cropping is performed by the real Electron decoder on the frozen JPEG.
+  const pixels = Buffer.alloc(100 * 100 * 4)
+  for (let y = 0; y < 100; y++) for (let x = 0; x < 100; x++) {
+    const i = (y * 100 + x) * 4
+    pixels[i] = x; pixels[i + 1] = y; pixels[i + 2] = 100; pixels[i + 3] = 255
+  }
+  const pixelImage = nativeImage.createFromBitmap(pixels, { width: 100, height: 100 })
+  const croppedPixels = pixelImage.crop({ x: 12, y: 23, width: 30, height: 40 }).toBitmap()
+  for (let y = 0; y < 40; y++) for (let x = 0; x < 30; x++)
+    assert.deepEqual(croppedPixels.subarray((y * 30 + x) * 4, (y * 30 + x + 1) * 4), pixels.subarray(((y + 23) * 100 + x + 12) * 4, ((y + 23) * 100 + x + 13) * 4))
   const visible = process.env.AISLING_FOCUS_SMOKE === '1'
   let memoryDatabaseFailure
   const win = await startDesktop({ show: visible, diagnostics: false, onMemoryDatabase(store, ready) {
@@ -61,6 +73,8 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
         return {
           stageMounted: true,
           bridge: typeof bridge.readDesktopContext,
+          windowObservationDisabled: typeof bridge.observeDesktopWindow === 'function'
+            && await bridge.observeDesktopWindow(crypto.randomUUID(), false, true) === undefined,
           storageGet: stored,
           nodeAccess: typeof window.require,
           origin: window.location.origin,
@@ -74,6 +88,7 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
 
   assert.equal(result.stageMounted, true)
   assert.equal(result.bridge, 'function')
+  assert.equal(result.windowObservationDisabled, true)
   assert.equal(result.storageGet, 'hello')
   assert.equal(result.nodeAccess, 'undefined')
   assert.equal(result.origin, 'aisling://stage')
@@ -180,6 +195,9 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       const pinia = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia
       const stage = pinia._s.get('stage'), settings = pinia._s.get('settings'), requests = []
       let reply = '', pending, reject = false
+      await settings.saveConsciousness({ ...settings.config.consciousness, baseUrl: 'https://smoke.invalid/v1', model: 'fixture', apiKey: 'synthetic' })
+      await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
+      await stage.setDesktopAwarenessEnabled(true)
       settings.activeChatProvider = { id: 'memory-smoke', complete: async request => {
         requests.push(request)
         if (pending) return new Promise(resolve => { pending.resolve = resolve })
@@ -191,6 +209,7 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
         if (stage.sending) throw new Error('Memory smoke did not settle')
       }
       const saved = () => JSON.parse(window.aislingDesktop.storage.getItem('aisling.conversations.v1')).sessions
+      ${seedSpeech}
       const marker = '[Cross-session recall evidence]'
       const evidence = request => request.messages.find(message => message.content?.startsWith(marker))?.content
       for (let n = 0; n < 100 && !document.querySelector('.settings-module input[role="switch"]'); n++)
@@ -202,7 +221,6 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
         .find(input => input.closest('label')?.textContent.trim() === label)
       const formationDefaultOff = ['Formation', 'Recall']
         .every(label => memorySwitch(label)?.checked === false)
-      const formationCopy = document.querySelector('.settings-module').textContent.includes('Uses your model in the background.')
       async function setMemory(enabled) {
         toggle.checked = enabled
         toggle.dispatchEvent(new Event('change', { bubbles: true }))
@@ -243,7 +261,7 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       enableNoteRecall()
       await setMemory(false)
       await new Promise(resolve => setTimeout(resolve, 0))
-      const collapsedWhenOff = document.querySelectorAll('.settings-module input[role="switch"]').length === 1
+      const collapsedWhenOff = !memorySwitch('Formation') && !memorySwitch('Recall')
         && settings.config.memory.formationEnabled === false
         && settings.config.memory.noteRecallEnabled !== true
       await setMemory(true)
@@ -259,13 +277,19 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
         target: { app: 'Synthetic browser', title: '萤桥发布', text: 'An old photograph.' }
       } })
       await setMemory(true)
-      reply = '萤桥发布：窗口旧照片不能证明你刚刚发布。'
-      stage.sendStimulus(autonomous()); await settled()
+      reply = JSON.stringify({ decision: 'deliver', text: '萤桥发布：窗口旧照片不能证明你刚刚发布。' })
+      const turn = await stage.runtime.ingest(autonomous())
+      seedSpeech(stage, oldId, turn)
       const autonomousIsolated = !evidence(requests.at(-1))
       pending = {}
-      stage.sendStimulus(autonomous()); stage.send('/quiet')
-      pending.resolve({ text: '萤桥发布：取消草稿，不是已交付经历。' }); pending = undefined
-      await settled()
+      const abort = new AbortController()
+      const cancelled = stage.runtime.ingest(autonomous(), {
+        signal: abort.signal, environment: { desktopIdle: false, microphoneActive: false, preference: 'normal' },
+      })
+      stage.send('/quiet'); abort.abort()
+      pending.resolve({ text: JSON.stringify({ decision: 'deliver', text: '萤桥发布：取消草稿，不是已交付经历。' }) })
+      pending = undefined
+      if ((await cancelled).output) throw new Error('Cancelled policy produced output')
       reject = true; stage.send('萤桥发布：这条请求会生成失败。'); await settled(); reject = false
       const stored = saved().find(session => session.id === oldId).messages
       stage.newConversation(); await setMemory(false); reply = ''
@@ -276,7 +300,7 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       const packed = evidence(requests.at(-1)), records = JSON.parse(packed.split('\n').at(-1))
       const scopes = new Set(records.map(record => record.sourceScope))
       const positions = records.map(record => record.position)
-      const report = { defaultOn, formationDefaultOff, formationCopy, collapsedWhenOff, formationNotReenabled,
+      const report = { defaultOn, formationDefaultOff, collapsedWhenOff, formationNotReenabled,
         autonomousIsolated, offIsolated, injected: !!packed,
         rolesSeparated: ['stored-user-report', 'stored-assistant-utterance', 'stored-autonomous-utterance'].every(scope => scopes.has(scope)),
         quotesIntact: stored.every(message => records.some(record => record.content === message.content)),
@@ -326,7 +350,8 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
               && JSON.parse(window.aislingDesktop.storage.getItem('aisling.config.v1')).memory.formationEnabled === false
               && JSON.parse(window.aislingDesktop.storage.getItem('aisling.config.v1')).memory.enabled === false
               && settings.config.memory.noteRecallEnabled !== true
-              && document.querySelectorAll('.settings-module input[role="switch"]').length === 1,
+              && ![...document.querySelectorAll('.settings-module input[role="switch"]')].some(input =>
+                ['Formation', 'Recall'].includes(input.closest('label')?.textContent.trim())),
               checked: toggle?.checked }
           }
           await new Promise(resolve => setTimeout(resolve, 10))
@@ -353,20 +378,27 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
     const report = await contents.executeJavaScript(`(async () => {
       const pinia = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia
       const stage = pinia._s.get('stage'), settings = pinia._s.get('settings'), requests = []
+      await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
+      await stage.setDesktopAwarenessEnabled(true)
+      const localWithoutProvider = stage.autonomous.enabled && !settings.activeChatProvider && !settings.config.desktopAwareness.jevApiKey
+      await settings.saveConsciousness({ ...settings.config.consciousness, baseUrl: 'https://smoke.invalid/v1', model: 'fixture', apiKey: 'synthetic' })
+      await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
+      await stage.setDesktopAwarenessEnabled(true)
       settings.activeChatProvider = { id: 'context-smoke', complete: async request => {
-        requests.push(request); return { text: '这首歌听起来有些忧伤。' }
+        requests.push(request); return { text: request.maxOutputTokens ? JSON.stringify({ decision: 'deliver', text: '这首歌听起来有些忧伤。' }) : '这首歌听起来有些忧伤。' }
       } }
       async function settled() {
         for (let n = 0; n < 200 && stage.sending; n++) await new Promise(resolve => setTimeout(resolve, 10))
         if (stage.sending) throw new Error('Context smoke did not settle')
       }
       const sessionId = stage.activeSessionId, observedAt = Date.now() - 1000
-      stage.sendStimulus({ id: 'context-smoke', kind: 'autonomous', source: 'desktop', at: Date.now(), candidate: {
+      ${seedSpeech}
+      const turn = await stage.runtime.ingest({ id: 'context-smoke', kind: 'autonomous', source: 'desktop', at: Date.now(), candidate: {
         id: 'candidate-smoke', objectId: 'object-smoke', source: 'foreground', change: 'appeared',
         snapshot: { capturedAt: observedAt, targetHwnd: '123', sequence: 1 },
-        target: { app: 'Synthetic player', title: 'Amber Lantern / Mira Vale', text: 'Public synthetic observation. '.repeat(100) }
+        target: { app: 'Synthetic player', title: 'Amber Lantern / Mira Vale', text: 'Public synthetic observation. '.repeat(40) }
       } })
-      await settled()
+      seedSpeech(stage, sessionId, turn)
       const saved = () => JSON.parse(window.aislingDesktop.storage.getItem('aisling.conversations.v1')).sessions
       const speech = saved().find(session => session.id === sessionId).messages[0]
       stage.send('你刚才说的是什么歌？'); await settled()
@@ -375,15 +407,20 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       const isolated = !JSON.stringify(requests[2]).includes('Amber Lantern')
       stage.switchSession(sessionId)
       const restored = stage.runtime.history[0].autonomousContext?.objectId === 'object-smoke'
+      stage.send('/quiet')
+      const quietStateRetained = stage.situationStatus.enabled && stage.autonomous.enabled
+        && settings.config.desktopAwareness.quietCognitionEnabled === false
       stage.deleteSession(sessionId)
-      return { delivered: speech.content === '这首歌听起来有些忧伤。',
+      await stage.setDesktopAwarenessEnabled(false)
+      const collectionStopped = !stage.autonomous.enabled && !(await window.aislingDesktop.readDesktopContext()).enabled
+      return { localWithoutProvider, collectionStopped, quietStateRetained, delivered: speech.content === '这首歌听起来有些忧伤。',
         basisSaved: speech.autonomousContext?.observedAt === observedAt && speech.autonomousContext?.deliveredAt >= observedAt,
         excerptBounded: speech.autonomousContext?.excerpt.length <= 240,
         basisInjected: followUp.some(message => message.content?.includes('[Past autonomous utterance basis]')),
         protocolClean: followUp.every(message => !('autonomousContext' in message)), isolated, restored,
         deleted: !saved().some(session => session.id === sessionId), calls: requests.length }
     })()`)
-    for (const key of ['delivered', 'basisSaved', 'excerptBounded', 'basisInjected', 'protocolClean', 'isolated', 'restored', 'deleted'])
+    for (const key of ['localWithoutProvider', 'collectionStopped', 'quietStateRetained', 'delivered', 'basisSaved', 'excerptBounded', 'basisInjected', 'protocolClean', 'isolated', 'restored', 'deleted'])
       assert.equal(report[key], true, key)
     assert.equal(report.calls, 3)
     console.log(JSON.stringify({ contextSmoke: 'passed', modelResponses: 'mocked', ...report }))
@@ -397,8 +434,13 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
     const report = await contents.executeJavaScript(`(async () => {
       const pinia = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia
       const stage = pinia._s.get('stage'), settings = pinia._s.get('settings')
-      await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, jevApiKey: 'smoke', replyHistoryEnabled: true })
-      settings.activeChatProvider = { id: 'smoke', complete: async () => ({ text: 'One candidate comment. (smoke)' }) }
+      await settings.saveConsciousness({ ...settings.config.consciousness, baseUrl: 'https://smoke.invalid/v1', model: 'fixture', apiKey: 'synthetic' })
+      await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
+      const requests = []
+      settings.activeChatProvider = { id: 'smoke', complete: async request => {
+        requests.push(request)
+        return { text: JSON.stringify({ decision: 'deliver', text: 'One candidate comment. (smoke)' }) }
+      } }
       await stage.setDesktopAwarenessEnabled(true)
       for (let n = 0; n < 120; n++) {
         if (stage.autonomous.decisions.some(d => d.reason === 'output-delivered') && stage.autonomous.decisions.some(d => d.reason === 'duplicate')) break
@@ -407,7 +449,7 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       const delivered = stage.autonomous.decisions.filter(d => d.reason === 'output-delivered')
       const duplicate = stage.autonomous.decisions.find(d => d.reason === 'duplicate' && d.candidateId === delivered[0]?.candidateId)
       const result = { deliveryCount: delivered.length, candidateId: delivered[0]?.candidateId, duplicateId: duplicate?.candidateId,
-        gate: duplicate?.reason, historyRecorded: !!stage.autonomous.observations.find(o => o.candidateId === delivered[0]?.candidateId)?.recentReply }
+        gate: duplicate?.reason, policyCalls: requests.length, hasTarget: !!JSON.parse(requests[0]?.messages[1]?.content ?? 'null')?.opportunity?.target, historyRecorded: !!stage.autonomous.observations.find(o => o.candidateId === delivered[0]?.candidateId)?.recentReply }
       await stage.setDesktopAwarenessEnabled(false)
       return result
     })()`)
@@ -415,7 +457,8 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
     assert.equal(report.duplicateId, report.candidateId)
     assert.equal(report.gate, 'duplicate')
     assert.equal(report.historyRecorded, true)
-    assert.ok(candidateJudgeRequests.some(request => request.state.candidate?.target))
+    assert.equal(report.hasTarget, true)
+    assert.equal(report.policyCalls, 1)
     console.log(JSON.stringify({ candidateSmoke: 'passed', realNativeCapture: true, modelResponses: 'mocked', ...report }))
     clearTimeout(timeout)
     win.destroy()
@@ -441,39 +484,35 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
     return
   }
 
+  // Feed the host's real hit testing without sampling the user's pointer.
+  const primaryWorkArea = screen.getPrimaryDisplay().workArea
+  const outside = { x: primaryWorkArea.x, y: primaryWorkArea.y }
+  let cursor = outside
+  screen.getCursorScreenPoint = () => cursor
+
   // Route transitions need a visible renderer; the smoke starts with a hidden Stage window.
   enterDesktopMode()
   returnToStage()
   if (process.env.AISLING_HISTORY_SETTING_SMOKE === '1') {
-    const historySetting = await contents.executeJavaScript(`(async () => {
+    const awarenessSettings = await contents.executeJavaScript(`(async () => {
     const router = document.querySelector('#app').__vue_app__.config.globalProperties.$router
     await router.push('/settings/desktop-awareness')
-    for (let n = 0; n < 50 && !document.querySelector('form .advanced-settings input[type=checkbox]'); n++)
+    for (let n = 0; n < 50 && !document.querySelector('.awareness-page details'); n++)
       await new Promise(resolve => setTimeout(resolve, 50))
-    const checkbox = document.querySelector('form .advanced-settings input[type=checkbox]')
-    if (!checkbox) throw new Error('Target reply history setting did not render')
-    const initiallyOff = !checkbox.checked
-    const results = []
-    for (const enabled of [true, false]) {
-      checkbox.click()
-      checkbox.closest('form').requestSubmit()
-      for (let n = 0; n < 50; n++) {
-        const saved = JSON.parse(window.aislingDesktop.storage.getItem('aisling.config.v1'))
-        if (saved?.desktopAwareness.replyHistoryEnabled === enabled) {
-          results.push({ enabled, awarenessEnabled: saved.desktopAwareness.enabled })
-          break
-        }
-        await new Promise(resolve => setTimeout(resolve, 20))
-      }
-    }
-    await router.push('/')
-    return { initiallyOff, results }
+    const page = document.querySelector('.awareness-page')
+    const advanced = page.querySelector('details')
+    const toggle = page.querySelector('[role="switch"]')
+    const dialog = page.querySelector('dialog')
+    const initiallyCollapsed = !advanced.open
+    toggle.click()
+    const agreementRequired = dialog.open && dialog.querySelector('[type="submit"]').disabled
+    dialog.querySelector('[type="button"]').click()
+    return { initiallyCollapsed, cooldownOnly: advanced.querySelectorAll('input').length === 1
+      && !!advanced.querySelector('[type="range"]'), agreementRequired, inactiveAfterDecline: !toggle.checked
+      && !(await window.aislingDesktop.readDesktopContext()).enabled }
   })()`)
-    assert.equal(historySetting.initiallyOff, true)
-    assert.deepEqual(historySetting.results, [
-      { enabled: true, awarenessEnabled: false }, { enabled: false, awarenessEnabled: false },
-    ])
-    console.log(JSON.stringify({ targetHistorySettingSmoke: 'passed', defaultOff: true, optInAndOptOut: true }))
+    assert.deepEqual(awarenessSettings, { initiallyCollapsed: true, cooldownOnly: true, agreementRequired: true, inactiveAfterDecline: true })
+    console.log(JSON.stringify({ desktopAwarenessSettings: 'passed', ...awarenessSettings }))
     clearTimeout(timeout)
     win.destroy()
     app.exit(0)
@@ -546,9 +585,13 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
   }
   const contextId = await contents.executeJavaScript('window.__smokeContext = crypto.randomUUID()')
   for (let i = 0; i < 2; i++) {
+    cursor = outside
     enterDesktopMode()
     const floatingWindow = BaseWindow.getAllWindows().find(window => window !== win)
     assert.equal(floatingWindow?.isAlwaysOnTop(), true)
+    const { x, y } = floatingWindow.getContentBounds()
+    const outsideFloatingWindow = { x: x - 1, y }
+    cursor = outsideFloatingWindow
     assert.equal(await contents.executeJavaScript('window.aislingDesktop.getMode()'), 'desktop')
     assert.equal(await contents.executeJavaScript('document.querySelectorAll(".desktop-surface").length'), 1)
     assert.equal(await contents.executeJavaScript('window.__smokeContext'), contextId)
@@ -565,10 +608,8 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       return canvas.getBoundingClientRect().height > presence.getBoundingClientRect().height
     })()`), true, 'the complete model canvas must extend behind the desktop bottom edge')
     if (process.env.AISLING_LAYOUT_SMOKE === '1') {
-      const originalCursor = screen.getCursorScreenPoint
       const work = screen.getDisplayMatching(floatingWindow.getContentBounds()).workArea
-      let cursor = { x: work.x + work.width / 2, y: work.y + work.height / 2 }
-      screen.getCursorScreenPoint = () => cursor
+      cursor = { x: work.x + work.width / 2, y: work.y + work.height / 2 }
       try {
         for (const direction of [-1, 1]) {
           cursor = { ...cursor, x: work.x + work.width / 2 }
@@ -597,7 +638,7 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
           assert.ok(menu)
           assert.deepEqual(menu.options, { window: floatingWindow })
         }
-      } finally { screen.getCursorScreenPoint = originalCursor }
+      } finally { cursor = outside }
       console.log(JSON.stringify({ desktopLayout: 'passed', partialDrag: 'both edges', composer: '320px maximum' }))
       clearTimeout(timeout)
       win.destroy()
@@ -609,7 +650,17 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       writeFileSync(entryScreenshot, (await contents.capturePage()).toPNG())
       await new Promise(resolve => setTimeout(resolve, 600))
       assert.equal(await contents.executeJavaScript('!document.querySelector(".desktop-surface .speech-bubble:not([hidden]), .desktop-surface .desktop-composer")'), true)
-      contents.send('aisling:desktop-pointer', 'character')
+      const hitPoint = await contents.executeJavaScript(`(() => {
+        const hit = document.querySelector('.desktop-surface .character-hit')
+        if (!hit) return null
+        const bounds = hit.getBoundingClientRect()
+        const x = Math.round(bounds.x + bounds.width / 2)
+        const y = Math.round(bounds.y + bounds.height / 2)
+        return document.elementFromPoint(x, y)?.closest('.character-hit') === hit ? { x, y } : null
+      })()`)
+      assert.ok(hitPoint, 'the character must have a hittable hover point')
+      const bounds = floatingWindow.getContentBounds()
+      cursor = { x: bounds.x + hitPoint.x, y: bounds.y + hitPoint.y }
       await new Promise(resolve => setTimeout(resolve, 350))
       const desktopUi = await contents.executeJavaScript(`(async () => {
         const settings = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s.get('settings')
@@ -636,8 +687,12 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
       assert.equal(desktopUi.composerShown, true)
       assert.equal(desktopUi.composerWidth, 320)
       assert.match(desktopUi.reply, /desktop smoke/)
-      contents.send('aisling:desktop-pointer', 'none')
-      await new Promise(resolve => setTimeout(resolve, 350))
+      cursor = outsideFloatingWindow
+      // The host must sample the leave before the renderer starts its hide timer.
+      await contents.executeJavaScript(`(async () => {
+        for (let n = 0; n < 20 && document.querySelector('.desktop-composer'); n++)
+          await new Promise(resolve => setTimeout(resolve, 50))
+      })()`)
       assert.equal(await contents.executeJavaScript('!document.querySelector(".desktop-composer")'), true)
       assert.equal(await contents.executeJavaScript(`(() => {
         document.querySelector('.character-hit').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
@@ -672,7 +727,30 @@ const timeout = setTimeout(() => { console.error('Desktop prod smoke timed out')
   BaseWindow.getAllWindows().find(window => window !== win).close()
   assert.equal(await contents.executeJavaScript('window.aislingDesktop.getMode()'), 'stage')
   writeFileSync(screenshot, (await contents.capturePage()).toPNG())
-  console.log(JSON.stringify({ ok: true, ...result }))
+  // Exercise invoke and the sandboxed context bridge with a synthetic JPEG from Main.
+  const observationChannel = 'aisling:desktop-awareness:read'
+  const requestId = randomUUID()
+  const jpeg = Uint8Array.from(pixelImage.toJPEG(84))
+  ipcMain.removeHandler(observationChannel)
+  ipcMain.handle(observationChannel, (event, request) => {
+    if (event.sender === contents && request?.requestId === requestId && request.image === true)
+      return { requestId, frame: { jpeg, width: 100, height: 100 } }
+  })
+  const binary = await contents.executeJavaScript(`(async () => {
+    const { requestId, frame } = await window.aislingDesktop.observeDesktopWindow(${JSON.stringify(requestId)}, false, true)
+    const exact = frame.jpeg instanceof Uint8Array && frame.jpeg.buffer instanceof ArrayBuffer
+      && frame.jpeg.byteOffset === 0 && frame.jpeg.byteLength === frame.jpeg.buffer.byteLength
+    const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', frame.jpeg.buffer)),
+      byte => byte.toString(16).padStart(2, '0')).join('')
+    const bitmap = await createImageBitmap(new Blob([frame.jpeg.buffer], { type: 'image/jpeg' }))
+    const dimensions = [bitmap.width, bitmap.height]
+    bitmap.close()
+    return { requestId, exact, hash, dimensions, grid: 'grid' in frame }
+  })()`)
+  assert.deepEqual(binary, { requestId, exact: true, hash: createHash('sha256').update(jpeg).digest('hex'),
+    dimensions: [100, 100], grid: false })
+  ipcMain.removeHandler(observationChannel)
+  console.log(JSON.stringify({ ok: true, ...result, binaryWindowObservation: true }))
   console.log(`Screenshot: ${screenshot}`)
   console.log(`Desktop screenshot: ${desktopScreenshot}`)
   console.log(`Entry screenshot: ${entryScreenshot}`)

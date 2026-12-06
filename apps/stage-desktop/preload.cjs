@@ -54,10 +54,20 @@ contextBridge.exposeInMainWorld('aislingDesktop', {
   },
   setDesktopAwareness: enabled => ipcRenderer.invoke('aisling:desktop-awareness:set', enabled),
   readDesktopContext: () => ipcRenderer.invoke('aisling:desktop-awareness:read'),
-  judgeDesktopContext: request => ipcRenderer.invoke('aisling:desktop-awareness:judge', request),
+  observeDesktopWindow: (requestId, page, image) => ipcRenderer.invoke('aisling:desktop-awareness:read', { requestId, page, image }),
+  onDesktopAwarenessStatus: callback => {
+    const listener = (_event, status) => callback(status)
+    ipcRenderer.on('aisling:desktop-awareness:status', listener)
+    return () => ipcRenderer.removeListener('aisling:desktop-awareness:status', listener)
+  },
+  setDesktopVisual: enabled => ipcRenderer.invoke('aisling:desktop-visual:set', enabled),
+  readDesktopVisual: (...args) => ipcRenderer.invoke('aisling:desktop-visual:read', ...args),
+  setDesktopEvidence: enabled => ipcRenderer.invoke('aisling:desktop-evidence:grant', enabled),
+  readDesktopWindow: stamp => ipcRenderer.invoke('aisling:desktop-evidence:read', stamp),
+  selectDesktopAttention: (id, input) => ipcRenderer.invoke('aisling:desktop-attention:select', id, input),
+  cancelDesktopAttention: id => ipcRenderer.invoke('aisling:desktop-attention:cancel', id),
   desktopDiagnostics: {
     enabled: process.argv.includes('--aisling-desktop-diagnostics'),
-    replyText: process.argv.includes('--aisling-desktop-diagnostics-reply-text'),
   },
   recordDesktopDiagnostic: record => {
     if (process.argv.includes('--aisling-desktop-diagnostics'))

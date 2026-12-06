@@ -1,92 +1,77 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
-const { createTypeSafeJudge, normalizeConversation, candidateForSnapshot, recentReplyForSnapshot } = require('./desktop-judge.cjs')
-const foreground = context => ({ id: 'c', objectId: 'o', source: 'foreground', change: 'appeared', target: context.focus,
-  snapshot: { capturedAt: context.capturedAt, targetHwnd: context.targetHwnd, sequence: context.sequence } })
+const { createTypeSafeJudge, normalizeConversation } = require('./desktop-judge.cjs')
 
-test('Jev scores the explicit B candidate, not A UIA or competing desktop context', async () => {
-  const context = { capturedAt: 1000, targetHwnd: '123', sequence: 1, focus: { app: 'player', title: 'A', text: 'Old A lyrics' },
-    media: [{ app: 'player', title: 'B', artist: 'Artist' }], mic: [], idleSeconds: 120 }
-  const candidate = { ...foreground(context), source: 'media', change: 'track-changed', target: context.media[0] }
-  let body
-  const judge = createTypeSafeJudge({ fetchImpl: async (_url, options) => {
-    body = JSON.parse(options.body)
-    return new Response(JSON.stringify({ answers: { should_interrupt: { type: 'noul', noul: 0.9 } } }))
+test('distinguishes a Jev transport failure, HTTP failure, and a later valid result', async () => {
+  let attempt = 0
+  const judge = createTypeSafeJudge({ fetchImpl: async () => {
+    attempt++
+    if (attempt === 1) throw new Error('synthetic network failure')
+    if (attempt === 2) return new Response(undefined, { status: 503 })
+    return Response.json({ answers: { select: { type: 'choice', choice: 'NONE' } } })
   } })
-  assert.deepEqual(await judge.judge(context, undefined, 'key', candidate), { shouldInterrupt: 0.9 })
-  assert.deepEqual(body.state.candidate, { source: 'media', change: 'track-changed', target: context.media[0] })
-  assert.equal(JSON.stringify(body.state).includes('Old A lyrics'), false)
-  assert.equal(body.state.background.idle, 'idle')
+  const input = { environment: {}, candidates: [{ id: 'c1', target: {} }] }
+  for (const expected of ['network-error', 'http-error', 'ok'])
+    assert.equal((await judge.judgeAttention(input, undefined, 'fixture')).status, expected)
+  assert.equal(attempt, 3)
 })
 
-test('snapshot and candidate targets are validated; ambiguous media is not guessed', () => {
-  const context = { capturedAt: 1000, targetHwnd: '123', sequence: 1, focus: { app: 'chrome', title: 'Page', text: 'Article' }, media: [] }
-  const candidate = foreground(context), request = { candidate }
-  assert.equal(candidateForSnapshot(request, context).id, 'c')
-  for (const field of ['capturedAt', 'targetHwnd', 'sequence'])
-    assert.throws(() => candidateForSnapshot({ candidate: { ...candidate, snapshot: { ...candidate.snapshot, [field]: 'other' } } }, context), /snapshot changed/)
-  assert.throws(() => candidateForSnapshot({ candidate: { ...candidate, target: { ...candidate.target, text: 'Other page' } } }, context), /does not match/)
-  const a = { app: 'player', title: 'A', artist: 'Artist' }, b = { ...a, title: 'B' }
-  const media = { ...candidate, source: 'media', target: a }
-  assert.throws(() => candidateForSnapshot({ candidate: media }, { ...context, media: [b] }), /stale or ambiguous/)
-  assert.throws(() => candidateForSnapshot({ candidate: media }, { ...context, media: [a,b] }), /stale or ambiguous/)
-  assert.equal(candidateForSnapshot({ candidate: media }, { ...context, media: [a,{ ...a, app: 'PLAYER.exe' }] }).target.title, 'A')
-})
-
-test('recent target replies are opt-in and bounded, with no old Event protocol', async () => {
-  const context = { capturedAt: 1000, targetHwnd: '123', sequence: 1, focus: { app: 'chrome', title: 'Page', text: 'Article' }, media: [], mic: [], idleSeconds: 0 }
-  const request = { candidate: foreground(context), recentReply: { deliveredAt: 900, summary: 'A recent target reply.' } }
-  assert.equal(recentReplyForSnapshot(request, context, false), undefined)
-  assert.deepEqual(recentReplyForSnapshot(request, context, true), request.recentReply)
-  for (const recentReply of [{ deliveredAt: 1001, summary: 'Future' }, { deliveredAt: 1, summary: 'x'.repeat(241) }, { deliveredAt: 1, summary: 'Reply', history: ['private'] }])
-    assert.throws(() => recentReplyForSnapshot({ ...request, recentReply }, context, true), /Invalid recent candidate reply/)
-  let body
-  const judge = createTypeSafeJudge({ fetchImpl: async (_url, options) => { body = JSON.parse(options.body); return new Response(JSON.stringify({ answers: { should_interrupt: { type: 'noul', noul: 0.2 } } })) } })
-  await judge.judge(context, undefined, 'key', request.candidate, request.recentReply)
-  assert.deepEqual(body.state.recent_reply, request.recentReply)
-  assert.equal(body.state.current_event, undefined)
-})
-
-test('single noul contract, strict probability validation and request deadline', async () => {
-  const originalKey = process.env.TYPESAFE_API_KEY
-  process.env.TYPESAFE_API_KEY = 'test'
-  const context = { capturedAt: 1000, targetHwnd: '123', sequence: 1, focus: { app: 'Code', title: 'test', text: 'screen' }, media: [], mic: [], idleSeconds: 12 }
-  const candidate = foreground(context)
-  let answer = { type: 'noul', noul: 0.9 }
-  const judge = createTypeSafeJudge({ fetchImpl: async (_url, options) => {
-    const request = JSON.parse(options.body)
-    assert.deepEqual(Object.keys(request.questions), ['should_interrupt'])
-    assert.equal(request.questions.should_interrupt.type, 'noul')
-    assert.deepEqual(request.state, { candidate: { source: 'foreground', change: 'appeared', target: context.focus }, background: { mic: [], idle: 'active' } })
-    assert.ok(options.signal instanceof AbortSignal)
-    return new Response(JSON.stringify({ answers: { should_interrupt: answer } }))
+test('spatial questions bind the selected candidate and exact frame; uncertain or invalid regions preserve Choice', async () => {
+  let choice = 'c2', box = { left: .2, top: .2, right: .6, bottom: .6 }, confidence = .9, existence = .95
+  let request
+  const judge = createTypeSafeJudge({ fetchImpl: async (_url, init) => {
+    request = JSON.parse(init.body)
+    const answers = { select: { type: 'choice', choice } }
+    for (const id of ['c1', 'c2']) {
+      answers[`region_${id}_current`] = { type: 'box', box, confidence }
+      answers[`exists_region_${id}_current`] = { type: 'noul', noul: existence }
+    }
+    return Response.json({ answers })
   } })
-  try {
-    for (const value of [0, 0.64, 0.65, 1]) {
-      answer = { type: 'noul', noul: value }
-      assert.deepEqual(await judge.judge(context, undefined, undefined, candidate), { shouldInterrupt: value })
-    }
-    for (const value of [null, true, '0.9', [0.1, 0.9], -1, 2, undefined]) {
-      answer = { type: 'noul', noul: value }
-      await assert.rejects(judge.judge(context, undefined, undefined, candidate), /invalid should_interrupt/)
-    }
-    const hanging = createTypeSafeJudge({ fetchImpl: (_url, options) => new Promise((_resolve, reject) => {
-      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
-    }) })
-    // Keep Node alive while the unref'ed native timeout expires.
-    const keepAlive = setInterval(() => {}, 1000)
-    try { await assert.rejects(hanging.judge(context, undefined, undefined, candidate), { name: 'TimeoutError' }) }
-    finally { clearInterval(keepAlive) }
-    delete process.env.TYPESAFE_API_KEY
-    await assert.rejects(judge.judge(context, undefined, undefined, candidate), /no Jev API Key/)
+  const input = { candidates: ['c1', 'c2'].map((id, i) => ({ id, source: 'foreground', target: {},
+    frames: [{ state: 'current', sequence: i + 1, at: 1000 + i, sourceStamp: `s${i}`, geometry: '96:800:600', width: 800, height: 600, jpeg: '/9j/2Q==' }] })) }
+  const run = () => judge.judgeAttention(input, undefined, 'fixture')
+  const valid = await run()
+  assert.equal(Object.values(request.questions).filter(q => q.type === 'box').length, 2)
+  assert.equal(valid.regions[0].sequence, 2)
+  assert.equal(valid.regions[0].assetId, request.state.candidates[1].frames[0].image)
+  for (const invalid of [{ left: -.1, top: .2, right: .5, bottom: .6 }, { left: .5, top: .2, right: .4, bottom: .6 },
+    { left: 0, top: 0, right: 1, bottom: 1 }, { left: .2, top: .2, right: .201, bottom: .201 },
+    { left: NaN, top: 0, right: .5, bottom: .5 }, null]) {
+    box = invalid
+    const result = await run(); assert.equal(result.choice, 'c2'); assert.equal(result.regions, undefined)
   }
-  finally {
-    if (originalKey === undefined) delete process.env.TYPESAFE_API_KEY
-    else process.env.TYPESAFE_API_KEY = originalKey
-  }
+  box = { left: .2, top: .2, right: .6, bottom: .6 }
+  confidence = undefined; assert.equal((await run()).regions, undefined)
+  confidence = .9; existence = .4; assert.equal((await run()).regions, undefined)
+  existence = .95; choice = 'NONE'; assert.equal((await run()).regions, undefined)
 })
 
-test('emotion: one choice + one score question, desktop only when given, strict validation', async () => {
+test('attention sends an independent Noul and a score for each candidate, with separate image assets', async () => {
+  let request, headers, selection = 'c2'
+  const judge = createTypeSafeJudge({ fetchImpl: async (_url, init) => {
+    request = JSON.parse(init.body); headers = init.headers
+    return Response.json({ answers: {
+      select: { type: 'choice', choice: selection }, worthwhile: { type: 'noul', noul: 0.13 },
+      inclination_c1: { type: 'score', score: 0 }, inclination_c2: { type: 'score', score: 1.67 },
+    }, usage: { input_tokens: 120, output_tokens: 10 } })
+  } })
+  const target = { app: 'fixture', title: 'Public fixture', text: 'Synthetic data' }
+  const frame = { jpeg: '/9j/2Q==', width: 384, height: 384, state: 'current', observedAt: '2026-11-28T00:00:00.000Z' }
+  const input = { environment: {}, candidates: ['c1','c2'].map(id => ({ id, source: 'foreground', target, frames: [frame] })) }
+  const outcome = await judge.judgeAttention(input, undefined, 'test-key')
+  assert.equal(request.model, 'jev-1.14.0')
+  assert.equal(headers['TypeSafe-Danger-Zone-Images'], 'true')
+  assert.deepEqual(Object.keys(request.questions.select.criteria), ['c1','c2','NONE'])
+  assert.equal(request.questions.worthwhile.type, 'noul')
+  assert.deepEqual(request.state.candidates.map(c => request.assets[c.frames[0].image].data_base64), [frame.jpeg, frame.jpeg])
+  assert.deepEqual({ status: outcome.status, choice: outcome.choice, worthwhile: outcome.worthwhile, inclination: outcome.inclination },
+    { status: 'ok', choice: 'c2', worthwhile: 0.13, inclination: 2 })
+  selection = 'outside'
+  assert.equal((await judge.judgeAttention(input, undefined, 'test-key')).status, 'invalid-choice')
+  assert.equal((await judge.judgeAttention({ ...input, candidates: [{ ...input.candidates[0], frames: [{ ...frame, width: 279 }] }] }, undefined, 'test-key')).status, 'invalid-request')
+})
+test('emotion: normal Choice and Score, accepting only conversational input', async () => {
   const conversation = [{ speaker: 'user', text: 'You look great today' }, { speaker: 'aisling', text: 'W-what? Stop it...' }]
   const desktop = { focus: { app: 'Code', title: 'main.ts', text: 'x'.repeat(3000) }, media: [{ app: 'Spotify', title: 'Song', artist: 'A' }], mic: [], idleSeconds: 3 }
   let requests = []
@@ -110,8 +95,7 @@ test('emotion: one choice + one score question, desktop only when given, strict 
   assert.deepEqual(plain.state, { conversation })
 
   await judge.judgeEmotion({ conversation, desktop }, undefined, 'key')
-  assert.deepEqual(Object.keys(requests[1].state.desktop), ['app', 'title', 'screen_text', 'media'])
-  assert.equal(requests[1].state.desktop.screen_text.length, 600)
+  assert.deepEqual(requests[1].state, { conversation })
 
   for (const bad of [
     { ...answers, emotion: { ...answers.emotion, choice: 'neutral' } },
@@ -135,4 +119,9 @@ test('conversation from the renderer is validated and capped', () => {
   assert.equal(normalizeConversation(turns).length, 8)
   assert.deepEqual(normalizeConversation([{ speaker: 'system', text: 'x' }, { speaker: 'user', text: '  ' }, { speaker: 'user', text: 1 }]), [])
   assert.equal(normalizeConversation([{ speaker: 'aisling', text: 'y'.repeat(1000) }])[0].text.length, 600)
+  assert.deepEqual(normalizeConversation([
+    { speaker: 'aisling', text: 'desktop', activityDerived: true },
+    { speaker: 'aisling', text: 'legacy desktop', autonomousContext: {} },
+    { speaker: 'user', text: 'ordinary' },
+  ]), [{ speaker: 'user', text: 'ordinary' }])
 })

@@ -109,10 +109,13 @@ function waitForVite(vite) {
 
 function launchElectron(extraEnv = {}) {
   const electronBin = resolveElectronBin()
+  const head = process.env.AISLING_DESKTOP_DIAGNOSTICS === '1'
+    ? spawnSync('git', ['-C', ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true }).stdout?.trim()
+    : undefined
   const electron = spawn(electronBin, [STAGE_DESKTOP_DIR], {
     cwd: STAGE_DESKTOP_DIR,
     stdio: 'inherit',
-    env: { ...process.env, ...extraEnv },
+    env: { ...process.env, ...extraEnv, AISLING_WORKSPACE_HEAD: head ?? '' },
   })
   children.push(electron)
   electron.on('error', (error) => {

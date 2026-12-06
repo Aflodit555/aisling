@@ -54,12 +54,12 @@ describe('bounded desktop object and content observations', () => {
     h.memory.reserve(a.id)
     h.sample('Article variation')
     const b = h.sample('Article variation').observation!
-    b.judgment = { key: 'cached', candidateId: b.candidateId, scores: { shouldInterrupt: 0.74 }, historyIncluded: false }
+    b.policyKeys = ['cached']
     h.sample('Unstable variation')
     h.memory.complete(a.id, 'Article comment.', true)
     expect(b).toMatchObject({ status: 'superseded', deliveredAt: null })
-    expect(b.judgment).toBeUndefined()
-    expect(h.sample('Unstable variation').observation?.status).toBe('superseded')
+    expect(b.policyKeys).toBeUndefined()
+    expect(h.sample('Unstable variation').observation).toMatchObject({ status: 'new', deliveredAt: null })
     h.sample('QQ conversation', 'qq', 'QQ')
     expect(h.sample('Article variation').observation?.status).toBe('superseded')
     expect(h.memory.find(a.id)).toMatchObject({ status: 'handled', recentReply: { summary: 'Article comment.' } })
@@ -69,9 +69,9 @@ describe('bounded desktop object and content observations', () => {
     h.memory.complete(a.id, 'Article comment.', false)
     h.sample('Article variation')
     const pending = h.sample('Article variation').observation!
-    pending.judgment = { key: 'cached', candidateId: pending.candidateId, scores: { shouldInterrupt: 0.74 }, historyIncluded: false }
+    pending.policyKeys = ['cached']
     h.sample('QQ conversation', 'qq', 'QQ')
-    expect(pending.status).toBe('superseded'); expect(pending.judgment).toBeUndefined()
+    expect(pending.status).toBe('superseded'); expect(pending.policyKeys).toBeUndefined()
     expect(h.sample('Article variation').observation?.status).toBe('superseded')
     expect(h.memory.observe({ ...desktop(100_000, 'Article variation'), idleSeconds: 60 }).observation?.status).toBe('superseded')
   })
@@ -184,5 +184,31 @@ describe('bounded desktop object and content observations', () => {
     expect(returned.candidate?.objectId).toBe(a.objectId)
     expect(returned.candidate?.id).not.toBe(a.id)
     expect(returned.observation).toMatchObject({ status: 'new', deliveredAt: null, recentReply: { summary: 'A reply.' } })
+  })
+  it('keeps the stable baseline and one intermediate sample within the same scope', () => {
+    const h = harness()
+    h.sample('Baseline')
+    expect(h.sample('Intermediate').candidate).toBeUndefined()
+    h.sample('New section')
+    const next = h.sample('New section').candidate
+    expect(next).toMatchObject({ change: 'content-changed', earlierEvidence: [
+      { source: 'uia', excerpt: 'Baseline', snapshot: { capturedAt: 3000 } },
+      { source: 'uia', excerpt: 'Intermediate', snapshot: { capturedAt: 5000 } },
+    ] })
+    h.memory.interrupt()
+    expect(h.sample('New section').candidate).toBeUndefined()
+    expect(h.sample('New section').candidate).not.toHaveProperty('earlierEvidence')
+    expect(h.records).toHaveLength(2)
+    expect(h.memory.metrics()).toMatchObject({ created: 2, merged: 2, deduplicated: 2 })
+  })
+  it('bounds pending targets and expires unmet opportunities without recreating them on a repeat', () => {
+    let time = 1000
+    const records: DesktopObservation[] = []
+    const registry = createDesktopObservations(records, () => time)
+    for (let i = 1; i <= 12; i++) registry.observe({ ...desktop(time += 1000), targetHwnd: String(i) }, () => false)
+    expect(registry.metrics()).toMatchObject({ created: 12, pending: 8, evicted: 4 })
+    time += 31_000
+    expect(registry.observe({ ...desktop(time), targetHwnd: '12' }).observation?.status).toBe('expired')
+    expect(registry.metrics()).toMatchObject({ created: 12, pending: 0, expired: 8 })
   })
 })

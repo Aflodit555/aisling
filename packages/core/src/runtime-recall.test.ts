@@ -72,3 +72,35 @@ it('repacks by relevance priority and preserves chronological presentation when 
   expect(records.map((r: { conversation: string }) => r.conversation)).toEqual(['C2', 'C1'])
   expect(request.messages.reduce((n, m) => n + estimateMessageTokens(m), 0)).toBeLessThanOrEqual(INPUT_TOKEN_LIMIT)
 })
+
+it('does not restore desktop Raw when Note selection is empty after revocation', async () => {
+  const lease = new AbortController()
+  const complete = vi.fn(async (_request: ChatCompletionRequest) => ({ text: 'An ordinary reply.' }))
+  const runtime = createCharacterRuntime({
+    character: createCharacter({ id: 'a', name: 'A', persona: '', capabilities: [] }),
+    getChatProvider: () => ({ id: 'mock', complete }), getDesktopChatSignal: () => lease.signal,
+    getRecallEvidence: () => JSON.stringify([{ content: 'DESKTOP-RAW-MARKER', autonomousBasis: {} }]),
+    getNoteContext: async () => { lease.abort('revoked'); return { current: async () => true, select: () => [] } },
+  })
+  expect(await runtime.ingest(createUserTextStimulus({ source: 'test', text: 'An unrelated question.' }))).toMatchObject({ status: 'completed' })
+  expect(JSON.stringify(complete.mock.calls[0]![0])).not.toContain('DESKTOP-RAW-MARKER')
+})
+
+it('fences historical desktop Note responses and their transcript descendants by the independent memory grant', async () => {
+  const memoryLease = new AbortController()
+  const complete = vi.fn(async (_request: ChatCompletionRequest) => ({ text: 'The past MuseumAtlas panel showed a pass.' }))
+  const runtime = createCharacterRuntime({
+    character: createCharacter({ id: 'a', name: 'A', persona: '', capabilities: [] }),
+    getChatProvider: () => ({ id: 'mock', complete }),
+    getDesktopChatSignal: () => new AbortController().signal,
+    getDesktopMemorySignal: () => memoryLease.signal,
+    getNoteContext: async () => ({ current: async () => true, usesDesktop: items => items.length > 0,
+      select: () => ['{"historicalDesktopObservation":true,"content":"MuseumAtlas passed."}'] }),
+  })
+  expect(await runtime.ingest(createUserTextStimulus({ source: 'test', text: 'What happened before?' })))
+    .toMatchObject({ activityDerived: true, observationMemoryDerived: true })
+  expect(complete.mock.calls[0]![0].desktopEvidence).toBe(true)
+  memoryLease.abort()
+  await runtime.ingest(createUserTextStimulus({ source: 'test', text: 'Tell me about today.' }))
+  expect(JSON.stringify(complete.mock.calls[1]![0])).not.toContain('MuseumAtlas')
+})

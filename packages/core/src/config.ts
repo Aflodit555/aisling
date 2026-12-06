@@ -17,6 +17,7 @@ export interface ConsciousnessConfig {
   apiKey: string
   model: string
   temperature: number
+  imageInput?: { baseUrl: string; model: string; enabled: boolean }
 }
 
 export interface DesktopAwarenessConfig {
@@ -24,10 +25,17 @@ export interface DesktopAwarenessConfig {
   cooldownSeconds: number
   /** TypeSafe / Jev API key for the desktop semantic judge (kept out of git and logs). */
   jevApiKey: string
-  /** Explicit opt-in: bounded successful replies to this candidate target may be sent to Jev. */
-  replyHistoryEnabled?: boolean
-  /** Experimental opt-in: send bounded foreground evidence to the current ChatProvider. */
+  consent?: { agreed: true; version: number; acceptedAt: number; recipient: string }
+  /** Effective permissions projected from current consent, never persisted as individual grants. */
+  policyReplyHistoryEnabled?: boolean
   situationEnabled?: boolean
+  quietCognitionEnabled?: boolean
+  visualEnabled?: boolean
+  backgroundEnabled?: boolean
+  attentionEnabled?: boolean
+  attentionImagesEnabled?: boolean
+  desktopChatEnabled?: boolean
+  desktopChatRecipient?: string
 }
 
 export interface SpeechConfig {
@@ -84,7 +92,7 @@ export function createDefaultConsciousnessConfig(): ConsciousnessConfig {
 export function createDefaultPlatformConfig(): PlatformConfig {
   return {
     consciousness: createDefaultConsciousnessConfig(),
-    desktopAwareness: { enabled: false, cooldownSeconds: 30, jevApiKey: '', replyHistoryEnabled: false },
+    desktopAwareness: { enabled: false, cooldownSeconds: 30, jevApiKey: '' },
     speech: {
       enabled: false,
       providerType: 'none',

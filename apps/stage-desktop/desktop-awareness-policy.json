@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "defaults": {
+    "visualEnabled": true,
+    "backgroundEnabled": false,
+    "attentionEnabled": true,
+    "attentionImagesEnabled": true,
+    "situationEnabled": true,
+    "policyReplyHistoryEnabled": true,
+    "quietCognitionEnabled": false
+  }
+}

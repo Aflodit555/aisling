@@ -31,10 +31,39 @@ export function buildChatProvider(config: ConsciousnessConfig): ChatProvider | u
       apiKey: config.apiKey,
       model: config.model,
       temperature: config.temperature,
+      supportsImages: supportsChatImages(config),
     })
   }
 
   return undefined
+}
+
+export function desktopChatRecipient(config: ConsciousnessConfig): string | undefined {
+  try {
+    const url = new URL(config.baseUrl.trim())
+    const model = config.model.trim()
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || !model) return
+    const identity = JSON.stringify([config.providerType, url.origin + url.pathname.replace(/\/+$/, ''), model])
+    if (identity.length <= 2048) return identity
+  } catch { /* An invalid route cannot receive desktop evidence. */ }
+}
+
+export function supportsChatImages(config: ConsciousnessConfig): boolean {
+  const declared = config.imageInput
+  if (declared?.baseUrl === config.baseUrl.trim() && declared.model === config.model.trim()) return declared.enabled === true
+  return knownChatImages(config)
+}
+
+function knownChatImages(config: ConsciousnessConfig): boolean {
+  try {
+    const url = new URL(config.baseUrl)
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash) return false
+    const route = url.pathname.replace(/\/+$/, '')
+    if (url.hostname === 'api.openai.com' && route === '/v1') return /^gpt-(?:4o(?:-mini)?|4\.1(?:-mini|-nano)?)$/.test(config.model)
+    if (url.hostname === 'api.ppio.com' && route === '/openai/v1') return config.model === 'qwen/qwen3.8-flash'
+    return (url.hostname === 'dashscope.aliyuncs.com' || /^[\w-]+\.cn-beijing\.maas\.aliyuncs\.com$/.test(url.hostname))
+      && route === '/compatible-mode/v1' && ['qwen3.7-flash', 'qwen3.8-flash'].includes(config.model)
+  } catch { return false }
 }
 
 /** Current ordinary-chat route only; background models retain their own request policy. */
@@ -50,6 +79,12 @@ export function userTextEnableThinking(config: Pick<ConsciousnessConfig, 'provid
   return undefined
 }
 
+/** The short autonomous JSON budget is reserved for the response on verified routes. */
+export function autonomousEnableThinking(config: ConsciousnessConfig): false | undefined {
+  if (config.baseUrl.replace(/\/+$/, '') === 'https://dashscope.aliyuncs.com/compatible-mode/v1' && config.model === 'qwen3.7-flash') return false
+  return userTextEnableThinking(config) ?? formationEnableThinking(config) ?? ppioFlashEnableThinking(config)
+}
+
 /** Formation's bounded JSON output uses the verified route's non-thinking mode. */
 export function formationEnableThinking(config: Pick<ConsciousnessConfig, 'providerType' | 'baseUrl' | 'model'>): false | undefined {
   try {
@@ -63,8 +98,7 @@ export function formationEnableThinking(config: Pick<ConsciousnessConfig, 'provi
   return undefined
 }
 
-/** P2-only route policy; no change to the shared Provider or ordinary chat defaults. */
-export function situationEnableThinking(config: Pick<ConsciousnessConfig, 'providerType' | 'baseUrl' | 'model'>): false | undefined {
+function ppioFlashEnableThinking(config: Pick<ConsciousnessConfig, 'providerType' | 'baseUrl' | 'model'>): false | undefined {
   try {
     const url = new URL(config.baseUrl)
     if (config.providerType === 'openai-compatible' && config.model === 'qwen/qwen3.8-flash'

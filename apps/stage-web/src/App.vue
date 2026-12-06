@@ -13,15 +13,17 @@ const stage = useStageStore()
 const mode = ref<'stage' | 'desktop'>('stage')
 let stopModeListener: (() => void) | undefined
 watch(mode, next => document.body.classList.toggle('desktop-mode', next === 'desktop'), { immediate: true })
-let autonomousTimer: ReturnType<typeof setInterval> | undefined
+let observationTimer: ReturnType<typeof setInterval> | undefined
 const stopAwarenessWatch = watch(() => stage.autonomous.enabled, (enabled) => {
-  clearInterval(autonomousTimer)
-  autonomousTimer = enabled ? setInterval(() => void stage.tickAutonomous(), DESKTOP_POLL_MS) : undefined
+  clearInterval(observationTimer)
+  observationTimer = enabled ? setInterval(() => void stage.tickAutonomous(), DESKTOP_POLL_MS) : undefined
 }, { flush: 'sync' })
 const interactionEvents = ['pointerdown', 'keydown', 'input', 'wheel'] as const
 function onInteraction(event: Event): void {
-  if (event.isTrusted)
+  if (event.isTrusted) {
+    if (event instanceof KeyboardEvent && event.key === 'Escape') stage.cancelEnvironmentRequest()
     stage.noteHumanInteraction()
+  }
 }
 
 onMounted(async () => {
@@ -40,7 +42,7 @@ onMounted(async () => {
 onUnmounted(() => {
   document.body.classList.remove('desktop-mode')
   stopModeListener?.()
-  clearInterval(autonomousTimer)
+  clearInterval(observationTimer)
   stopAwarenessWatch()
   void stage.setDesktopAwarenessEnabled(false, false)
   for (const event of interactionEvents)

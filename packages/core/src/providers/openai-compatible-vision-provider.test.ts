@@ -48,7 +48,7 @@ describe('openai-compatible vision provider', () => {
       fetchImpl,
     })
 
-    await expect(provider.analyze({ image: { data: new ArrayBuffer(0), mimeType: 'image/png' } }))
+    await expect(provider.analyze({ image: { data: new ArrayBuffer(1), mimeType: 'image/png' } }))
       .rejects.toThrow(/401/)
   })
 })

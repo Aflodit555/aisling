@@ -14,13 +14,14 @@ import {
 import { defineStore } from 'pinia'
 import { computed, reactive, ref, shallowRef } from 'vue'
 
-import { createLocalStorageConfigStore } from '../config/local-storage-config-store'
+import { createLocalStorageConfigStore, DESKTOP_CONSENT_VERSION, desktopAwarenessWithPolicy, hasDesktopConsent } from '../config/local-storage-config-store'
 import { resolvePersistentStorage } from '../storage/desktop-storage'
 import {
   buildChatProvider,
   buildSpeechProvider,
   buildVisionProvider,
   buildWebSearchTool,
+  desktopChatRecipient,
   speechConfigurationIssue,
   visionConfigurationIssue,
 } from '../runtime/provider-factory'
@@ -37,12 +38,17 @@ export const useSettingsStore = defineStore('settings', () => {
   const activeWebSearchTool = shallowRef<Tool | undefined>(undefined)
 
   const activeTools = computed(() => (activeWebSearchTool.value ? [activeWebSearchTool.value] : []))
+  const chatRecipient = computed(() => desktopChatRecipient(config.value.consciousness))
+  const desktopAwarenessConsented = computed(() => hasDesktopConsent(config.value.desktopAwareness, chatRecipient.value))
+  const desktopChatAuthorized = computed(() => desktopAwarenessConsented.value && !!chatRecipient.value
+    && config.value.desktopAwareness.desktopChatEnabled === true
+    && config.value.desktopAwareness.desktopChatRecipient === chatRecipient.value)
 
   const speechReady = computed(() => !speechConfigurationIssue(config.value.speech))
   const visionReady = computed(() => !visionConfigurationIssue(config.value.vision))
   const webSearchReady = computed(() => config.value.webSearch.providerType === 'duckduckgo')
   type Module = 'speech' | 'vision' | 'webSearch'
-  const activationRequested = reactive({ speech: false, vision: false, webSearch: false, desktopAwareness: false })
+  const activationRequested = reactive({ speech: false, vision: false, webSearch: false })
   const moduleError = reactive({ speech: '', vision: '', webSearch: '', desktopAwareness: '' })
   const moduleBusy = reactive({ speech: false, vision: false, webSearch: false, desktopAwareness: false })
   const saveAndEnable = computed(() => ({
@@ -69,7 +75,8 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function load(): Promise<void> {
-    await applyConfig(await configStore.get())
+    const next = await configStore.get()
+    await applyConfig({ ...next, desktopAwareness: desktopAwarenessWithPolicy(next.desktopAwareness, desktopChatRecipient(next.consciousness)) })
     if ((config.value.speech.enabled && !speechReady.value)
       || (config.value.vision.enabled && !visionReady.value)
       || (config.value.webSearch.enabled && !webSearchReady.value)) {
@@ -87,23 +94,33 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function saveConsciousness(next: ConsciousnessConfig): Promise<void> {
-    await applyConfig({ ...config.value, consciousness: next }, true)
+    const consciousness = { ...next }
+    if (consciousness.imageInput?.baseUrl !== next.baseUrl.trim() || consciousness.imageInput?.model !== next.model.trim())
+      delete consciousness.imageInput
+    const recipient = desktopChatRecipient(consciousness)
+    const desktopAwareness = desktopAwarenessWithPolicy(config.value.desktopAwareness, recipient)
+    await applyConfig({ ...config.value, consciousness, desktopAwareness }, true)
+  }
+
+  async function storeDesktopAwareness(next: DesktopAwarenessConfig): Promise<void> {
+    const updated = { ...config.value, desktopAwareness: desktopAwarenessWithPolicy(next, chatRecipient.value) }
+    try { await configStore.set(updated) }
+    catch { throw new Error('Could not save settings.') }
+    config.value = updated
   }
 
   async function saveDesktopAwareness(next: DesktopAwarenessConfig): Promise<void> {
     const current = config.value.desktopAwareness
-    const updated = { ...config.value, desktopAwareness: {
-      enabled: Boolean(next.enabled),
-      cooldownSeconds: Number.isFinite(next.cooldownSeconds)
-        ? Math.max(10, Math.min(300, Math.round(next.cooldownSeconds / 5) * 5))
-        : current.cooldownSeconds,
-      jevApiKey: typeof next.jevApiKey === 'string' ? next.jevApiKey : current.jevApiKey,
-      replyHistoryEnabled: next.replyHistoryEnabled === true,
-      ...(next.situationEnabled === true ? { situationEnabled: true } : {}),
-    } }
-    try { await configStore.set(updated) }
-    catch { throw new Error('Could not save settings.') }
-    config.value = updated
+    await storeDesktopAwareness({ enabled: next.enabled, consent: current.consent,
+      cooldownSeconds: Number.isFinite(next.cooldownSeconds) ? next.cooldownSeconds : current.cooldownSeconds,
+      jevApiKey: typeof next.jevApiKey === 'string' ? next.jevApiKey : current.jevApiKey })
+  }
+
+  async function acceptDesktopAwarenessConsent(recipient: string | undefined): Promise<void> {
+    if (recipient !== chatRecipient.value) throw new Error('The chat route changed. Review desktop awareness again.')
+    await storeDesktopAwareness({ ...config.value.desktopAwareness, enabled: false, consent: {
+      agreed: true, version: DESKTOP_CONSENT_VERSION, acceptedAt: Date.now(), recipient: recipient ?? '',
+    } })
   }
 
   function configurationIssue(module: Module, next = config.value): string {
@@ -186,11 +203,15 @@ export const useSettingsStore = defineStore('settings', () => {
     activeTools,
     activeVisionProvider,
     activeWebSearchTool,
+    chatRecipient,
+    desktopAwarenessConsented,
+    desktopChatAuthorized,
     config,
     load,
     loaded,
     saveConsciousness,
     saveDesktopAwareness,
+    acceptDesktopAwarenessConsent,
     saveSpeech,
     saveVision,
     saveWebSearch,

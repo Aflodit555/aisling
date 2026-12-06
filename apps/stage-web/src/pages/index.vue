@@ -28,7 +28,9 @@ function onImage(payload: { image: ImageInput; caption: string }): void {
     />
     <InteractionDock
       :messages="messages"
-      :sending="sending"
+      :sending="sending || visionProcessing"
+      :environment-pending="stage.environmentPending"
+      :environment-status="stage.environmentStatus"
       :sessions="sessions"
       :active-session-id="activeSessionId"
       @send="stage.send"
@@ -36,6 +38,7 @@ function onImage(payload: { image: ImageInput; caption: string }): void {
       @select-session="stage.switchSession"
       @new-conversation="stage.newConversation"
       @delete-session="stage.deleteSession"
+      @cancel-environment="stage.cancelEnvironmentRequest"
     />
   </div>
 </template>

@@ -11,6 +11,10 @@ async function fixture() {
   await fs.mkdir(root, { recursive: true })
   return fs.mkdtemp(path.join(root, 'test-'))
 }
+test('an unconfigured mirror has no Vault and refuses to sync', async () => {
+  assert.deepEqual(mirrorConfig(null), { enabled: false, vault: '' })
+  await assert.rejects(createObsidianMirror().sync({ notes: [], relations: [] }), /Invalid Obsidian vault/)
+})
 test('content titles are literal and short; empty and unsafe characters have safe fallbacks', () => {
   assert.equal(noteTitle('用户报告：已经购买手碟。'), '已经购买手碟')
   assert.equal(noteTitle('用户问询：PDF 如何导出？'), 'PDF 如何导出')

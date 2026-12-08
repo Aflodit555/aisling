@@ -47,10 +47,10 @@ onUnmounted(() => clearInterval(timer))
     <label for="obsidian-vault">{{ t('Obsidian mirror') }}</label>
     <input id="obsidian-vault" v-model="vault" type="text" :title="error ? t(error) : vault" :aria-label="t('Obsidian vault path')"
       :aria-invalid="!!error" :disabled="busy" spellcheck="false" @change="save()" @keydown.enter.prevent="save()">
-    <button type="button" class="icon-btn obsidian-open" :aria-label="t('Open in Obsidian')" :title="t('Open in Obsidian')" :disabled="!bridge" @click="open">
+    <button type="button" class="icon-btn obsidian-open" :aria-label="t('Open in Obsidian')" :title="t('Open in Obsidian')" :disabled="!bridge || !vault.trim()" @click="open">
       <Icon name="external" :size="17" />
     </button>
-    <ModuleToggle :label="'Sync Obsidian'" :enabled="config.enabled" :disabled="busy || !bridge" @change="save($event)" />
+    <ModuleToggle :label="'Sync Obsidian'" :enabled="config.enabled" :disabled="busy || !bridge || (!config.enabled && !vault.trim())" @change="save($event)" />
     <span class="mirror-announcement" role="status">{{ t(error) }}</span>
   </div>
 </template>

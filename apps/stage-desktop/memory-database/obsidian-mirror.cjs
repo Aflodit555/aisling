@@ -30,9 +30,8 @@ function noteTitle(content) {
 }
 
 function createObsidianMirror(vault = defaultVault) {
-  const root = path.join(vault, 'Aisling Memory')
   async function sync({ notes, relations }) {
-    await validateVault(vault)
+    const root = path.join(await validateVault(vault), 'Aisling Memory')
     await fs.mkdir(root, { recursive: false }).catch(error => { if (error.code !== 'EEXIST') throw error })
     await ordinary(root, true)
     const managed = new Map()

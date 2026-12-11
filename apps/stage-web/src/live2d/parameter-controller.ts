@@ -99,7 +99,7 @@ export function createParameterController(): ParameterController {
       try {
         core.setParameterValueById(id, value)
       }
-      catch {}
+      catch { /* Keep restoring other parameters if this write fails. */ }
     }
     overwritten = new Map()
   }

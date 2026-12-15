@@ -3,6 +3,7 @@ const { ProtocolError, isNoteV2, schemaForFile } = require('./protocol.cjs')
 const { validNoteV2Operation, validRuntimeOperation, validRelationOperation, operationFingerprint, needsMultipleSources } = require('./note-v1.cjs')
 const { sourceKey } = require('./erasure.cjs')
 const { sourceMessageLookup } = require('../memory-evidence.cjs')
+const { isObservationRef, observationSubject, validObservationMeaning } = require('../observation-contract.mjs')
 
 /**
  * @param {() => Promise<{ node: string, entry: string, file: string, readOnly?: boolean }>} resolveWorker
@@ -153,6 +154,9 @@ function createNoteV2Store(resolveWorker, report, authority) {
   }
 
   function hasRequiredReports(meaning, messages) {
+    if (meaning.subject === observationSubject)
+      return validObservationMeaning(meaning, messages)
+    if (messages.some(message => message?.kind === 'observation')) return false
     const users = new Set(messages.filter(message => message.role === 'user')
       .map(message => message.content.normalize('NFKC').trim()))
     const minimum = needsMultipleSources(meaning) ? 2 : ['fact', 'preference', 'project-state'].includes(meaning.kind) ? 1 : 0
@@ -176,18 +180,24 @@ function createNoteV2Store(resolveWorker, report, authority) {
     configureMirror: config => request('configureMirror', [config]),
     mirrorStatus: () => request('mirrorStatus', []),
     getEmbedding: id => request('getEmbedding', [id]),
-    getEmbeddingHead: id => serial(() => eligibleHead(id, true)),
+    getEmbeddingHead: id => serial(async () => {
+      return eligibleHead(id, true)
+    }),
     listEmbeddingHeads(afterId = '') {
       return serial(async () => {
         const page = await request('listNoteHeads', [afterId]), notes = []
-        for (const head of page.notes) { const valid = await eligibleHead(head.note.id, true); if (valid) notes.push(valid) }
+        for (const head of page.notes) {
+          const valid = await eligibleHead(head.note.id, true)
+          if (valid) notes.push(valid)
+        }
         return { notes, nextCursor: page.nextCursor }
       })
     },
     putEmbedding(value) {
       return serial(async () => {
         const head = await eligibleHead(value.noteId, true)
-        if (!head || head.note.version !== value.noteVersion) throw new ProtocolError('stale-version', 'Embedding source changed')
+        if (!head || head.note.version !== value.noteVersion)
+          throw new ProtocolError('stale-version', 'Embedding source changed')
         const expected = require('../note-embedding.cjs').embeddingIdentity(head.note, { modelId: value.modelId })
         if (value.contentHash !== expected.contentHash || value.projectionVersion !== expected.projectionVersion)
           throw new ProtocolError('invalid-evidence', 'Embedding projection changed')
@@ -253,8 +263,22 @@ function createNoteV2Store(resolveWorker, report, authority) {
         }
         const from = await eligibleHead(input.from), to = await eligibleHead(input.to)
         if (!from || !to) throw new ProtocolError('invalid-endpoint', 'Relation requires eligible endpoints')
-        if (!input.sources.evidence.every(sourceMessageLookup(authority.readData())))
+        const lookup = sourceMessageLookup(authority.readData())
+        if (!input.sources.evidence.every(lookup))
           throw new ProtocolError('invalid-evidence', 'Relation source changed')
+        if (input.sources.evidence.some(isObservationRef) || from.note.subject === observationSubject || to.note.subject === observationSubject) {
+          const anchor = input.scope
+          const refs = input.sources.evidence
+          const contains = (grounds, candidate) => grounds.evidence.some(ref => sourceKey(ref) === sourceKey(candidate))
+          if (input.action !== 'LINK' || input.type !== 'ASSOCIATED_WITH' || !anchor || refs.length !== 2
+            || refs[0].sessionId === refs[1].sessionId
+            || !(contains(from.grounds, refs[0]) && contains(to.grounds, refs[1])
+              || contains(from.grounds, refs[1]) && contains(to.grounds, refs[0]))
+            || !refs.every(ref => lookup(ref).content.includes(anchor))
+            || ![...from.grounds.evidence, ...to.grounds.evidence, ...refs].filter(isObservationRef)
+              .every(ref => authority.canUseObservation?.(lookup(ref)?.observation)))
+            throw new ProtocolError('invalid-evidence', 'Observation relation is not supported by the bound samples')
+        }
         return request('applyRelationOperation', [input])
       })
     },
@@ -282,6 +306,13 @@ function createNoteV2Store(resolveWorker, report, authority) {
           throw new ProtocolError('invalid-evidence', 'Original message is missing, ineligible or changed')
         if (meaning && !hasRequiredReports(meaning, sources))
           throw new ProtocolError('insufficient-evidence', 'Note requires distinct user reports')
+        if (meaning?.subject === observationSubject || target?.subject === observationSubject
+          || [...input.sources.evidence, ...(context ?? [])].some(isObservationRef)) {
+          if (input.action !== 'ADD' || meaning?.subject !== observationSubject
+            || ![...input.sources.evidence, ...(context ?? [])].filter(isObservationRef)
+              .every(ref => authority.canUseObservation?.(lookup(ref)?.observation)))
+            throw new ProtocolError('invalid-evidence', 'Observation source is not authorized for this operation')
+        }
         return request('applyNoteOperation', [input])
       })
     },

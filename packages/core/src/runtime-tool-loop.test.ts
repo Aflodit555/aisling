@@ -64,3 +64,83 @@ it('terminates a new-session ordinary reply once, and reports a failed tool with
   expect(failed.requests).toHaveLength(2)
   expect(JSON.stringify(failed.diagnostic)).not.toContain('private tool error')
 })
+
+it('attaches transient user images for multimodal tools, enforces redirect:error, and marks history stale on next turn', async () => {
+  const requests: Array<{ body: { messages: Array<{ role: string; content: unknown; tool_call_id?: string }> }; redirect?: RequestRedirect }> = []
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer
+  const provider = createOpenAICompatibleProvider({
+    baseUrl: 'https://offline.invalid', apiKey: 'test', model: 'test', supportsImages: true,
+    fetchImpl: async (_url, init) => {
+      requests.push({ body: JSON.parse(init!.body as string), redirect: init?.redirect })
+      const round = requests.length
+      const message = round === 1
+        ? { content: null, tool_calls: [{ id: 'call_vis', type: 'function', function: { name: 'inspect_desktop', arguments: '{"mode":"visual"}' } }] }
+        : { content: round === 2 ? 'The status light is orange.' : 'Follow-up reply.' }
+      return Response.json({ choices: [{ message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }] })
+    },
+  })
+  const lease = new AbortController()
+  const runtime = createCharacterRuntime({
+    character: createCharacter({ id: 'a', name: 'A', persona: 'Aisling', capabilities: [] }),
+    getChatProvider: () => provider,
+    getDesktopChatSignal: () => lease.signal,
+    getTools: () => [{
+      name: 'inspect_desktop', description: 'inspect', parameters: {},
+      async run() {
+        return {
+          content: JSON.stringify({ app: 'Demo', title: 'Monitor', text: 'Preview OK' }),
+          images: [{ mimeType: 'image/jpeg', data: jpeg }],
+          desktopEvidence: true,
+          evidenceKind: 'desktop',
+        }
+      },
+    }],
+  })
+  const turn1 = await runtime.ingest(createUserTextStimulus({ source: 'test', text: 'What color is the light?' }))
+  expect(turn1.status).toBe('completed')
+  expect(turn1.evidenceKind).toBe('desktop')
+  expect(turn1.activityDerived).toBe(true)
+  expect(requests).toHaveLength(2)
+  expect(requests[1]!.redirect).toBe('error')
+  const round2Messages = requests[1]!.body.messages
+  expect(round2Messages.at(-2)).toEqual({ role: 'tool', content: '{"app":"Demo","title":"Monitor","text":"Preview OK"}', tool_call_id: 'call_vis' })
+  expect(round2Messages.at(-1)?.role).toBe('user')
+  expect(Array.isArray(round2Messages.at(-1)?.content)).toBe(true)
+  expect((round2Messages.at(-1)?.content as Array<{ type: string }>).some(part => part.type === 'image_url')).toBe(true)
+  // Transient tool & image messages are never persisted to conversation history.
+  expect(runtime.history).toHaveLength(2)
+  expect(runtime.history[1]?.evidenceKind).toBe('desktop')
+
+  // Next turn structurally marks the prior desktop reply as STALE historical observation.
+  await runtime.ingest(createUserTextStimulus({ source: 'test', text: 'What about later?' }))
+  const turn2Messages = requests[2]!.body.messages
+  expect(turn2Messages.some(m => m.role === 'system' && typeof m.content === 'string' && m.content.includes('Historical desktop observation reply') && m.content.includes('STALE'))).toBe(true)
+})
+
+it('enforces fresh tool execution when Round 0 skips a required live-state refresh (E2 structural guard)', async () => {
+  const requests: Array<{ messages: Array<{ role: string; content: unknown; tool_call_id?: string }> }> = []
+  const provider = createOpenAICompatibleProvider({
+    baseUrl: 'https://offline.invalid', apiKey: 'test', model: 'test',
+    fetchImpl: async (_url, init) => {
+      requests.push(JSON.parse(init!.body as string))
+      const content = requests.length === 1 ? 'Hallucinated Midnight Drive' : 'Now playing Morning Rain.'
+      return Response.json({ choices: [{ message: { content }, finish_reason: 'stop' }] })
+    },
+  })
+  const getMedia = vi.fn(async () => ({ content: '{"playing":{"title":"Morning Rain"}}', desktopEvidence: true as const, evidenceKind: 'media' as const }))
+  const lease = new AbortController()
+  const runtime = createCharacterRuntime({
+    character: createCharacter({ id: 'a', name: 'A', persona: 'Aisling', capabilities: [] }),
+    getChatProvider: () => provider,
+    getDesktopChatSignal: () => lease.signal,
+    getTools: () => [{ name: 'get_playing_media', description: 'media', parameters: {}, run: getMedia }],
+    requiresFreshTool: () => ({ name: 'get_playing_media', args: {} }),
+  })
+  const turn = await runtime.ingest(createUserTextStimulus({ source: 'test', text: 'Changed track, what is playing now?' }))
+  expect(turn.status).toBe('completed')
+  expect(turn.output?.text).toBe('Now playing Morning Rain.')
+  expect(turn.evidenceKind).toBe('media')
+  expect(getMedia).toHaveBeenCalledOnce()
+  expect(requests).toHaveLength(2)
+  expect(requests[1]!.messages.some(m => m.role === 'tool' && String(m.content).includes('Morning Rain'))).toBe(true)
+})

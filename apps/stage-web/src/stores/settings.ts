@@ -15,6 +15,7 @@ import { defineStore } from 'pinia'
 import { computed, reactive, ref, shallowRef } from 'vue'
 
 import { createLocalStorageConfigStore, DESKTOP_CONSENT_VERSION, desktopAwarenessWithPolicy, hasDesktopConsent } from '../config/local-storage-config-store'
+import { observationGrant } from '../../../stage-desktop/observation-contract.mjs'
 import { resolvePersistentStorage } from '../storage/desktop-storage'
 import {
   buildChatProvider,
@@ -43,6 +44,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const desktopChatAuthorized = computed(() => desktopAwarenessConsented.value && !!chatRecipient.value
     && config.value.desktopAwareness.desktopChatEnabled === true
     && config.value.desktopAwareness.desktopChatRecipient === chatRecipient.value)
+  const observationAuthorized = computed(() => config.value.memory.enabled && desktopChatAuthorized.value
+    && !!observationGrant(config.value.memory.observation, chatRecipient.value))
 
   const speechReady = computed(() => !speechConfigurationIssue(config.value.speech))
   const visionReady = computed(() => !visionConfigurationIssue(config.value.vision))
@@ -162,9 +165,15 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function setMemoryEnabled(enabled: boolean): Promise<void> {
-    config.value = { ...config.value, memory: { ...config.value.memory, enabled: enabled === true,
-      formationEnabled: enabled === true && config.value.memory.enabled && config.value.memory.formationEnabled === true } }
-    if (!enabled) delete config.value.memory.noteRecallEnabled
+    const on = enabled === true
+    const memory = {
+      ...config.value.memory,
+      enabled: on,
+      formationEnabled: on,
+    }
+    if (on && window.aislingDesktop?.noteRecall) memory.noteRecallEnabled = true
+    else delete memory.noteRecallEnabled
+    config.value = { ...config.value, memory }
     await persist()
   }
 
@@ -179,6 +188,15 @@ export const useSettingsStore = defineStore('settings', () => {
     else delete memory.noteRecallEnabled
     config.value = { ...config.value, memory }
     await persist()
+  }
+
+  async function setObservationMemory(enabled: boolean): Promise<ObservationMemoryStatus> {
+    const bridge = window.aislingDesktop?.observationMemory
+    if (!bridge) throw new Error('Observation memory is unavailable.')
+    const result = await bridge.set(enabled, chatRecipient.value)
+    const stored = await configStore.get()
+    config.value.memory = { ...config.value.memory, observation: stored.memory.observation }
+    return result
   }
 
   async function saveEmbedding(embedding: NonNullable<PlatformConfig['memory']['embedding']>): Promise<void> {
@@ -206,6 +224,7 @@ export const useSettingsStore = defineStore('settings', () => {
     chatRecipient,
     desktopAwarenessConsented,
     desktopChatAuthorized,
+    observationAuthorized,
     config,
     load,
     loaded,
@@ -219,6 +238,7 @@ export const useSettingsStore = defineStore('settings', () => {
     setMemoryEnabled,
     setMemoryFormationEnabled,
     setNoteRecallEnabled,
+    setObservationMemory,
     speechReady,
     visionReady,
     webSearchReady,

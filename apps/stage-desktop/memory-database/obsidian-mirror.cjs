@@ -31,6 +31,11 @@ function noteTitle(content) {
 
 function createObsidianMirror(vault = defaultVault) {
   async function sync({ notes, relations }) {
+    // Observation authorization covers Chat only. Never mirror contents or relation metadata.
+    notes = notes.filter(note => note.subject !== 'desktop-display'
+      && ![...(note.sources ?? []), ...(note.contextEvidence ?? [])].some(ref => ref.sessionId.startsWith('desktop-observation-')))
+    const visible = new Set(notes.map(note => note.id))
+    relations = relations.filter(relation => visible.has(relation.source) && visible.has(relation.target))
     const root = path.join(await validateVault(vault), 'Aisling Memory')
     await fs.mkdir(root, { recursive: false }).catch(error => { if (error.code !== 'EEXIST') throw error })
     await ordinary(root, true)

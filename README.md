@@ -1,34 +1,33 @@
 # Aisling
 
-Aisling is a Live2D AI companion for Windows. It holds conversations, can speak its replies aloud, and can answer questions about the app you are using when you enable Desktop Awareness. You choose the model services it uses.
+Aisling is a Live2D AI companion for Windows. It holds streaming conversations, can speak its replies aloud, remembers conversations and shared desktop/media experiences, and can inspect your active window, playing media, or an explicitly authorized read-only workspace folder when enabled. You choose the model services it uses.
 
-**v0.4.0** · Windows Electron desktop app and browser development preview. See the [changelog](CHANGELOG.md).
+**v0.4.1** · Windows Electron desktop app and browser development preview. See the [changelog](CHANGELOG.md).
 
-See the [v0.4.0 Memory baseline verification](docs/release-v0.4.0.md) for the earlier Note v2 and Obsidian results. Long-term model quality and installer distribution require separate validation.
+See the [v0.4.0 Memory baseline verification](docs/release-v0.4.0.md) for the earlier Note v2 and Obsidian results, and `docs/research/` for v0.4.1 perception, latency, memory recall, and workspace verification records. Long-term model quality and installer distribution require separate validation.
 
 ## What you can do
 
-- **Chat** with a Live2D character with gaze, expression and speech-driven mouth animation. Switch between saved conversations, attach images to image-capable chat models, and configure the chat service in **Settings → Consciousness**.
-- **Use Memory** to bring relevant excerpts from previous conversations into a reply. On Desktop, optionally enable Note v2 Formation and Recall. Notes are backed by original messages, and proposals that require review can be approved or rejected. Obsidian Mirror can export managed Markdown notes and their links to a selected vault. See [Memory](docs/memory.md) and [Obsidian Mirror](docs/obsidian-memory-mirror.md).
+- **Chat** with a Live2D character with gaze, expression, speech-driven mouth animation, and streaming responses. Switch between saved conversations, attach images to image-capable chat models, and configure the chat service in **Settings → Consciousness**. Verified DashScope / Alibaba MaaS routes use non-thinking streaming defaults and report streamed token usage.
+- **Use Memory & Experiential Recall** in **Settings → Memory**. Turning on **Memory** enables Note v2 formation and recall backed by LadybugDB and original evidence. Optionally authorize **Observation memory** (with an explicit consent dialog) so factual desktop and media observations can be deduplicated, embedded (on same-host verified routes), and recalled naturally across sessions and languages. Revoking **Observation memory** immediately stops collection and erases stored observation notes and embeddings. **Obsidian mirror** exports managed Markdown notes and links to a selected vault, and **Advanced** houses Embedding Model settings. See [Memory](docs/memory.md) and [Obsidian Mirror](docs/obsidian-memory-mirror.md).
 - **Listen to replies** with **Browser / System Voice** or **Alibaba (DashScope TTS)** in **Settings → Speech**. Configure Alibaba credentials in that page if you choose that service.
 
-## Desktop Awareness
+## Desktop Awareness & Controlled Read-Only Workspace
 
-Ask about the current app window, the page you are reading, or what is playing. Aisling can inspect the current external window or recover the last verified window when focus moves to Aisling. It checks that the window still matches before using its evidence. It observes one verified window at a time. Computer Use and automatic control of your apps are outside its scope.
+Aisling uses a unified Tool Calling pipeline (`inspect_desktop`, `get_playing_media`) for interactive environment questions while preserving **TypeSafe / Jev** 1Hz background perception and shared `SituationWorkingState` context:
 
-For webpages, Aisling prefers text exposed by Windows UI Automation. When the text is unavailable, a fresh window image can be used if your chat model accepts images. Some windows provide incomplete text or cannot be captured reliably. Music identification uses Windows playback-session metadata. If the session is missing, ambiguous, or unidentifiable, Aisling may be unable to tell what is playing. In context, a follow-up such as “What about now?” can request a fresh reading.
-
-If Aisling cannot verify fresh evidence and the chat service is available, it can reply that it could not confirm what you asked about. If the chat service cannot reply, the interface shows a brief status and lets you continue.
+- **On-demand Desktop & Webpage Perception**: `inspect_desktop` uses text-first UI Automation (reusing fresh 1Hz snapshots when available) and captures a fresh window JPEG only when visual appearance is needed or UIA text is unavailable (on image-capable chat routes). Historical live replies are structurally marked stale so state-change follow-ups fetch fresh evidence instead of guessing from earlier turns.
+- **Live Media Perception**: `get_playing_media` reads fresh Windows playback-session metadata on each request. If no session is playing or multiple sessions are ambiguous, Aisling reports that playback could not be confirmed rather than guessing.
+- **Controlled Read-Only Workspace Files (Optional)**: In **Settings → Desktop Awareness**, you can explicitly choose a local **Workspace folder (read-only)** (off / fail-closed by default) or revoke it at any time. When enabled, `list_workspace_files` and `read_workspace_file` run inside Electron’s main process with canonical path & junction containment, sensitive filename and inline secret redaction, binary guards, and strict size/line bounds.
+- **Explicit Scope Boundaries**: File writing, deletion, command execution, GUI automation, and general Computer Use are **not** implemented.
 
 ### Enable it and choose what to share
 
 1. Open **Settings → Desktop Awareness** and select **Enable desktop awareness**. Desktop Awareness starts off. On the first enable attempt, read the agreement, check the confirmation box, and select **Agree and enable**. You can select **Not now** to leave it off.
-2. Electron’s main process verifies the saved consent before it enables collection. Consent is tied to the configured chat route. A different provider, endpoint, or model may require you to review the agreement again. Previous settings alone do not authorize collection.
-3. The page provides a **TypeSafe / Jev API Key** field for desktop attention. **Advanced settings** contains **Autonomous delivery cooldown**, which defaults to 30 seconds and ranges from 10 to 300 seconds.
+2. Electron’s main process verifies saved consent before enabling collection. Consent is bound to the configured chat route (`redirect: 'error'` is enforced on desktop evidence requests). Changing provider, endpoint, or model requires re-reviewing consent.
+3. The page provides a **TypeSafe / Jev API Key** field for background attention, **Advanced settings** for **Autonomous delivery cooldown** (default 30s, range 10–300s), and the optional **Workspace folder (read-only)** selector and revoke control.
 
-Aisling collects and selects observations locally. With Desktop Awareness enabled, selected window text, images, playback details, or short context can be sent to your configured Chat Provider. TypeSafe / Jev can receive selected evidence when evaluating whether Aisling should speak up on its own. Explicit observation requests use the Chat Provider. The current defaults keep background window reading off. Turning off **Enable desktop awareness** stops new collection and sharing from this feature.
-
-Configure service credentials in Settings. Desktop settings and conversations are stored in the local Profile, while the browser preview uses browser storage. See [Desktop Awareness and data flow](docs/autonomous-speaking.md) and the [Desktop host guide](docs/desktop-host.md).
+Aisling collects and filters observations locally. Turning off **Enable desktop awareness** stops new collection and sharing immediately. See [Desktop Awareness and data flow](docs/autonomous-speaking.md) and the [Desktop host guide](docs/desktop-host.md).
 
 ## Run from source
 

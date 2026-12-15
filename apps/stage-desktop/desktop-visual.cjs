@@ -173,10 +173,10 @@ function createDesktopVisual() {
       } finally { observing = false }
     },
     /** @returns {Promise<WindowReading|undefined>} */
-    async identify(hwnd, sourceStamp = '', background = false) {
+    async identify(hwnd, sourceStamp = '', background = false, includeText = false) {
       // Foreground identity gets the next turn after the one physical capture already in progress.
       if (pending) await pending.finished
-      return request(hwnd, 'identity', sourceStamp, background)
+      return request(hwnd, includeText ? 'identity-text' : 'identity', sourceStamp, background)
     },
     /** @returns {Promise<WindowReading|undefined>} */
     readWindow: (hwnd, sourceStamp) => request(hwnd, 'uia', sourceStamp, true),

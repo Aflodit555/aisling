@@ -1,5 +1,6 @@
 import { safeText } from './memory-text.mjs'
 import { parseSemanticJudgment, refKey } from './note-semantic-contract.mjs'
+import { observationPrompt, observationProposals } from './observation-contract.mjs'
 
 export const limits = { units: 3, sources: 12, evidenceBytes: 6000, inputBytes: 15000, outputChars: 16000, timeoutMs: 45000 }
 const kinds = ['event', 'fact', 'pattern', 'preference', 'project-state', 'open-question']
@@ -56,6 +57,7 @@ const bytes = value => new TextEncoder().encode(JSON.stringify(value)).length
 const timestamp = value => Number.isFinite(value) && value >= 0 && value <= 8.64e15 ? new Date(value).toISOString() : 'unknown'
 
 export function formationInput(context) {
+  if (context.mode === 'observation') return { messages: observationPrompt(context.observation), subjects: [] }
   const { evidence, notes, speakers } = context
   const subjects = Object.entries(speakers).map(([role, speaker]) => ({
     subject: speaker.subject, role, confirmed: true, description: role + ' speaker', speechPrefix: speaker.prefix,
@@ -102,6 +104,7 @@ function dates(time) {
 }
 
 export function parseNoteProposals(raw, context) {
+  if (context.mode === 'observation') return observationProposals(raw, context.observation, true)
   check(typeof raw === 'string' && raw.length <= limits.outputChars, 'output-limit')
   let body
   try { body = JSON.parse(raw) } catch { throw new Error('invalid-json') }
@@ -170,6 +173,10 @@ export function parseNoteProposals(raw, context) {
 
 /** Reject invalid proposals independently; never rescue an invalid source or loosen a single-item contract. */
 export function parseNoteBatch(raw, context) {
+  if (context.mode === 'observation') {
+    const proposals = observationProposals(raw, context.observation)
+    return proposals.map((proposal, index) => ({ wire: JSON.parse(raw).items[index], proposal }))
+  }
   check(typeof raw === 'string' && raw.length <= limits.outputChars, 'output-limit')
   let body
   try { body = JSON.parse(raw) } catch { throw new Error('invalid-json') }

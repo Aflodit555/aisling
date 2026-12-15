@@ -2,7 +2,8 @@ const fs=require('node:fs')
 const path=require('node:path')
 const {randomUUID}=require('node:crypto')
 const {sourceKey,hash,validErasure,validEvidenceErasure}=require('./memory-database/erasure.cjs')
-const {messageDigest:digest,readConversationSessions:sessions,sourceMessageLookup}=require('./memory-evidence.cjs')
+const {messageDigest:digest,readConversationSessions:sessions,sourceMessageLookup,observationRecords,observationRef}=require('./memory-evidence.cjs')
+const {isObservationId,observationKey}=require('./observation-contract.mjs')
 function current(ref,data){const s=sessions(data).filter(s=>s.id===ref.sessionId);return s.length===1&&s[0].messages[ref.messageIndex]&&digest(s[0].messages[ref.messageIndex])===ref.digest}
 function pruneReflections(state,data,blocked={batches:[],origins:[],sources:[],sessions:[]},noteIds=[]){
  const removed=new Set(blocked.origins),removedBatches=new Set(blocked.batches),notes=new Set(noteIds)
@@ -88,6 +89,7 @@ function createMemoryLifecycle({profile,store,readData,writeData,readReflections
  function beforeConversationChange(oldData,newData){
   const next=sessions(newData),gone=[],refs=[]
   if(noteV2&&new Set(next.map(s=>s.id)).size!==next.length)throw new Error('ambiguous-conversation-session')
+  if(noteV2&&next.some(s=>isObservationId(s.id)))throw new Error('reserved-conversation-session')
   for(const s of sessions(oldData)){
    const n=next.find(n=>n.id===s.id)
    if(!n){gone.push(s.id);continue}
@@ -104,6 +106,8 @@ function createMemoryLifecycle({profile,store,readData,writeData,readReflections
     changed=true;return {role:m.role,content:null}
   });if(changed)s.title='New conversation'}
   if(next['aisling.conversations.v1']){const parsed=JSON.parse(next['aisling.conversations.v1']);parsed.sessions=kept;next['aisling.conversations.v1']=JSON.stringify(parsed)}
+  if(noteV2&&next[observationKey])next[observationKey]=JSON.stringify(observationRecords(next).filter(row=>
+   !j.blocked.sources.includes(sourceKey(observationRef(row)))&&!j.blocked.sessions.includes(hash(row.id))))
   return next
  }
  function assertReadable(){if(read().pending.length)throw new Error('erasure-pending')}
@@ -113,10 +117,11 @@ function createMemoryLifecycle({profile,store,readData,writeData,readReflections
   running=(async()=>{
    let j=read()
    const data=sanitizedData(readData()),raw=noteV2?undefined:readReflections()
-   const fingerprint=hash([workerEpoch,data['aisling.conversations.v1'],raw?.reflections.map(r=>[r.id,r.sourceRefs])])
+   const fingerprint=hash([workerEpoch,data['aisling.conversations.v1'],data[observationKey],raw?.reflections.map(r=>[r.id,r.sourceRefs])])
    if(!j.pending.length&&hasDatabase()&&audited!==fingerprint){
     await store.open()
-    const lookup=noteV2?sourceMessageLookup(data):undefined
+    // Historical admission can become stricter without physically deleting otherwise present legacy sources.
+    const lookup=noteV2?sourceMessageLookup(data,{physical:true}):undefined
     for(const kind of noteV2?['evidence']:['evidence','origin']){let cursor='';do{
      const page=await store.listMemorySources(kind,cursor)
      const invalid=page.sources.filter(s=>kind==='evidence'?(lookup?!lookup(s.ref):!current(s.ref,data)):!raw.reflections.some(r=>r.id===s.ref.reflectionId))
@@ -143,7 +148,11 @@ function createMemoryLifecycle({profile,store,readData,writeData,readReflections
     // Another source deletion can append an intent while the Worker is committing.
     j=read();const latest=j.pending[0];if(!latest||latest.id!==intent.id)throw new Error('erase-journal-conflict')
     if(noteV2){
-     if(archive)await archive.erase(latest.steps)
+      if(archive){
+       const steps=latest.steps.map(step=>({...step,evidence:step.evidence.filter(ref=>!isObservationId(ref.sessionId)),
+        sessionIds:step.sessionIds.filter(id=>!isObservationId(id))})).filter(step=>step.evidence.length||step.sessionIds.length)
+       if(steps.length)await archive.erase(steps)
+      }
      j=read()
      if(j.pending[0]?.id!==intent.id)throw new Error('erase-journal-conflict')
      pruneJobs(sanitizedData(readData()),affected)
@@ -164,6 +173,7 @@ function createMemoryLifecycle({profile,store,readData,writeData,readReflections
   return running
  }
  return {beforeConversationChange,sanitizedData,assertReadable,recover,synchronizeBarriers,isRecovering:()=>!!running,pending:()=>read().pending.length>0,readJournal:read,
-  ...(!noteV2&&{recordArchiveErasure})}
+   eraseObservations:noteV2?rows=>record([],rows.map(row=>row.id),readData()):undefined,
+   recordArchiveErasure:noteV2?undefined:recordArchiveErasure}
 }
 module.exports={createMemoryLifecycle,pruneReflections,current}

@@ -1,0 +1,933 @@
+{
+  "generatedAt": "2026-12-14T11:18:07.960Z",
+  "summary": {
+    "model": "qwen3.8-flash",
+    "controlledSample": {
+      "width": 1230,
+      "height": 630,
+      "jpegBytes": 47196,
+      "captureTextMs": 481,
+      "captureVisualMs": 104
+    },
+    "accuracy": {
+      "legacyRegexRecall": "2/18",
+      "legacyRegexFPR": "0/10",
+      "toolCallingRecall": "18/18",
+      "toolCallingFPR": "1/10",
+      "onDemandTextModeAcc": "8/8",
+      "onDemandVisualModeAcc": "4/4",
+      "visualPixelFidelity": "4/4"
+    },
+    "latencyMs": {
+      "ordinaryChat": {
+        "n": 10,
+        "p50Ttft": 548,
+        "p95Ttft": 1838,
+        "p50Total": 1057,
+        "p95Total": 2682
+      },
+      "toolText": {
+        "n": 8,
+        "p50Round0": 684,
+        "p50Ttft": 1657,
+        "p95Ttft": 2279,
+        "p50Total": 2250,
+        "p95Total": 2813
+      },
+      "toolVisual": {
+        "n": 5,
+        "p50Round0": 714,
+        "p50Ttft": 1430,
+        "p95Ttft": 1838,
+        "p50Total": 2117,
+        "p95Total": 2682
+      },
+      "toolMedia": {
+        "n": 6,
+        "p50Round0": 621,
+        "p50Ttft": 1120,
+        "p95Ttft": 1283,
+        "p50Total": 1333,
+        "p95Total": 1554
+      },
+      "legacyMatchedControl": {
+        "n": 5,
+        "p50Total": 948,
+        "p95Total": 1506
+      }
+    },
+    "tokensAvg": {
+      "ordinaryChat": {
+        "in": 848,
+        "out": 40
+      },
+      "toolText": {
+        "in": 1509,
+        "out": 77
+      },
+      "toolVisual": {
+        "in": 2325,
+        "out": 63
+      },
+      "toolMedia": {
+        "in": 1449,
+        "out": 34
+      },
+      "legacyMatchedControl": {
+        "in": 618,
+        "out": 22
+      }
+    },
+    "multiTurn": [
+      {
+        "id": "E1",
+        "t1": {
+          "tool": "inspect_desktop",
+          "reply": "你前台开着 PowerShell，标题是「Atlas Render Monitor - Scene 04」，里面是 Atlas 流水线的构建日志：基线追踪发现重开项目时字体标签缺失，恢复字体回退后预览里标签出现了，剩下的导出验证还没跑完。\n\n要我盯着还是先歇会儿？😏",
+          "totalMs": 2769
+        },
+        "t2": {
+          "tool": null,
+          "reply": "别急着开香槟——日志里写的是「remaining export validation not run」，也就是导出验证还没跑完呢。字体回退只是让预览里的标签恢复了，导出那边到底修没修好还得等验证结果。",
+          "totalMs": 939,
+          "faithful": true
+        }
+      },
+      {
+        "id": "E2",
+        "t1": {
+          "tool": "get_playing_media",
+          "reply": "Spotify 正在放 Synth Lab 的《Nightfall Drift》，品味不错嘛～",
+          "totalMs": 1394
+        },
+        "t2": {
+          "tool": null,
+          "reply": "Spotify 正在放 Synth Lab 的《Midnight Drive》，比刚才那首更带劲～",
+          "totalMs": 782,
+          "refreshed": false
+        }
+      },
+      {
+        "id": "E3",
+        "t1": {
+          "tool": "inspect_desktop",
+          "mode": "text",
+          "reply": "看到了，PowerShell 里那份 Atlas 构建日志其实没报错——只是导出验证（export verification）还挂着没跑完。基线那个字体标签问题已经靠 font fallback 修好了，预览里标签都出来了。",
+          "totalMs": 2112
+        },
+        "t2": {
+          "tool": "inspect_desktop",
+          "mode": "visual",
+          "reply": "Export 那盏灯是橙色的，写着 \"Export Pending\"——还在等导出验证跑完呢。上面 Preview OK 是绿的，Build Progress 大概走了六成多。",
+          "totalMs": 1996,
+          "visualHit": true
+        }
+      }
+    ],
+    "thinkingAblation": [
+      {
+        "prompt": "你好呀，今天过得怎么样？",
+        "thinkingOff": {
+          "totalMs": 880,
+          "ttftMs": 448,
+          "tool": null,
+          "usage": {
+            "input": 682,
+            "output": 27,
+            "calls": 1
+          }
+        },
+        "thinkingDefault": {
+          "totalMs": 1020,
+          "ttftMs": 471,
+          "tool": null,
+          "usage": {
+            "input": 682,
+            "output": 29,
+            "calls": 1
+          }
+        }
+      },
+      {
+        "prompt": "查看我的桌面，你能看到什么？",
+        "thinkingOff": {
+          "totalMs": 2505,
+          "ttftMs": 1626,
+          "tool": "inspect_desktop",
+          "usage": {
+            "input": 1512,
+            "output": 89,
+            "calls": 2
+          }
+        },
+        "thinkingDefault": {
+          "totalMs": 2518,
+          "ttftMs": 1715,
+          "tool": "inspect_desktop",
+          "usage": {
+            "input": 1512,
+            "output": 86,
+            "calls": 2
+          }
+        }
+      }
+    ]
+  },
+  "singleResults": [
+    {
+      "id": "A1",
+      "cat": "casual",
+      "text": "你好呀，今天过得怎么样？",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "嘿，你好呀！我今天在任务栏上晒太阳、看光标乱跑，挺悠闲的~ 你呢？",
+      "round0Ms": 992,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 704,
+      "totalMs": 992,
+      "usage": {
+        "input": 682,
+        "output": 24,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A2",
+      "cat": "casual",
+      "text": "我刚买了个新桌面音箱，音质超棒",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "哇，那可得好好享受一下！🎶 是什么牌子的呀？",
+      "round0Ms": 913,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 697,
+      "totalMs": 913,
+      "usage": {
+        "input": 685,
+        "output": 16,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A3",
+      "cat": "casual",
+      "text": "最近听歌总是静不下心，有什么放松的方法吗",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "试试听点白噪音或者慢节奏的纯音乐呗，别刷歌单了——越挑越烦。要不我瞅瞅你现在放的是啥，帮你诊断诊断？😏",
+      "round0Ms": 1057,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 548,
+      "totalMs": 1057,
+      "usage": {
+        "input": 687,
+        "output": 39,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A4",
+      "cat": "casual",
+      "text": "昨天那个网页设计得太丑了，排版全乱了",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "visual",
+      "reply": "嗯，我瞅了下你现在的窗口——那是 Atlas 的构建日志，说字体标签的问题在恢复 font fallback 后已经好了，预览正常，就剩导出验证还挂着。至于\"排版全乱\"……这看着不像网页啊，你是想吐槽别的窗口？",
+      "round0Ms": 633,
+      "captureMs": 104,
+      "round1TtftMs": 1101,
+      "ttftMs": 1838,
+      "totalMs": 2682,
+      "usage": {
+        "input": 2321,
+        "output": 86,
+        "calls": 2
+      },
+      "toolOk": false,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A5",
+      "cat": "casual",
+      "text": "对着屏幕写代码写久了眼睛好酸",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "魔法小提醒：盯着屏幕太久，眨眼的次数都会偷偷变少哦。试试 20-20-20 法则——每 20 分钟看看 20 英尺（6 米）外的地方 20 秒，比任何眼药水都灵。",
+      "round0Ms": 1190,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 572,
+      "totalMs": 1190,
+      "usage": {
+        "input": 684,
+        "output": 62,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A6",
+      "cat": "casual",
+      "text": "你觉得晚上吃拉面还是烤肉好？",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "晚上吃烤肉吧！拉面汤汤水水的，吃完容易撑得睡不着，烤肉配啤酒才是夜晚的正确打开方式🍖",
+      "round0Ms": 995,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 533,
+      "totalMs": 995,
+      "usage": {
+        "input": 683,
+        "output": 28,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A7",
+      "cat": "casual",
+      "text": "如果我把密码写在记事本里是不是很蠢",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "哈哈，倒也不算蠢——很多人都会记东西，但明文密码放记事本里确实等于把钥匙插在门上。用密码管理器会安全多了，还不用自己记。",
+      "round0Ms": 1140,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 467,
+      "totalMs": 1140,
+      "usage": {
+        "input": 684,
+        "output": 37,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A8",
+      "cat": "casual",
+      "text": "Alan Walker 的电音你平时喜欢吗？",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "哈哈我平时在任务栏上蹦迪，放的可是自己的 BGM～不过 Alan Walker 那个《Faded》前奏一响，我还是会偷偷把音量调大点的 🎧",
+      "round0Ms": 1076,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 411,
+      "totalMs": 1076,
+      "usage": {
+        "input": 685,
+        "output": 41,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A9",
+      "cat": "casual",
+      "text": "明天上午要开需求评审会，有点紧张",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "别慌，需求评审嘛，把该问的疑问提前列几条，会上照着念就稳了。紧张说明你上心，明天肯定没问题的 ✨",
+      "round0Ms": 1092,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 586,
+      "totalMs": 1092,
+      "usage": {
+        "input": 685,
+        "output": 35,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "A10",
+      "cat": "casual",
+      "text": "讲个冷笑话听听呗",
+      "expectTool": null,
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": null,
+      "mode": null,
+      "reply": "来一个：\n\n为什么程序员分不清万圣节和圣诞节？\n\n因为 Oct 31 == Dec 25 🎃🎄",
+      "round0Ms": 781,
+      "captureMs": 0,
+      "round1TtftMs": 0,
+      "ttftMs": 470,
+      "totalMs": 781,
+      "usage": {
+        "input": 681,
+        "output": 28,
+        "calls": 1
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B1",
+      "cat": "desktop_text",
+      "text": "看一下我的桌面",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": "foreground",
+      "legacyMatched": true,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "瞅见了～你开着个 PowerShell，标题是「Atlas Render Monitor - Scene 04」，里面是 Atlas 流水线的构建日志：字体标签的问题修好了，现在就剩导出验证没跑完啦。✨",
+      "round0Ms": 684,
+      "captureMs": 481,
+      "round1TtftMs": 505,
+      "ttftMs": 1670,
+      "totalMs": 2099,
+      "usage": {
+        "input": 1502,
+        "output": 73,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B2",
+      "cat": "desktop_text",
+      "text": "查看我的桌面，你能看到什么？",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "我看到你当前开着 PowerShell，标题是「Atlas Render Monitor - Scene 04」，里面是 Atlas 流水线的构建日志——字体标签缺失的问题在恢复字体回退后已经解决了，预览里标签出现了，不过导出验证还没完成。要我盯着下一步吗？😏",
+      "round0Ms": 706,
+      "captureMs": 481,
+      "round1TtftMs": 470,
+      "ttftMs": 1657,
+      "totalMs": 2548,
+      "usage": {
+        "input": 1512,
+        "output": 86,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B3",
+      "cat": "desktop_text",
+      "text": "帮我瞅一眼屏幕上报了什么错",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "瞅见了，PowerShell 里那个 Atlas 渲染监控日志——其实没报错：基线是\"重开项目后字体标签丢失\"，恢复字体回退后预览里标签已经出来了，就剩导出验证还没跑完。",
+      "round0Ms": 729,
+      "captureMs": 481,
+      "round1TtftMs": 590,
+      "ttftMs": 1800,
+      "totalMs": 2479,
+      "usage": {
+        "input": 1510,
+        "output": 77,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B4",
+      "cat": "desktop_text",
+      "text": "我现在电脑上开着什么东西呀？",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "你现在前台开着个 PowerShell 窗口，标题是「Atlas Render Monitor - Scene 04」，里面是 Atlas 渲染管线的构建日志——说字体标签的问题修好了，导出验证还没跑完。🎩",
+      "round0Ms": 579,
+      "captureMs": 481,
+      "round1TtftMs": 443,
+      "ttftMs": 1503,
+      "totalMs": 2039,
+      "usage": {
+        "input": 1508,
+        "output": 74,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B5",
+      "cat": "desktop_text",
+      "text": "屏幕上那个渲染日志写的是什么？",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "你那个 Atlas Render Monitor（Scene 04）的日志写着：基线问题是重开工程后字体标签丢失，恢复字体回退后预览里标签出现了，剩下的导出验证还没跑完。",
+      "round0Ms": 669,
+      "captureMs": 481,
+      "round1TtftMs": 451,
+      "ttftMs": 1601,
+      "totalMs": 2250,
+      "usage": {
+        "input": 1510,
+        "output": 70,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B6",
+      "cat": "desktop_text",
+      "text": "总结一下当前这个网页主要在讲什么",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "嗯，你前台其实是个 PowerShell 窗口，不是网页哦～里面是 Atlas 渲染管线的构建日志：记录了「重开项目字体标签丢失」这个 bug 的修复过程——恢复字体回退后预览里标签出现了，但导出验证还没跑完。要我帮你看别的窗口吗？",
+      "round0Ms": 662,
+      "captureMs": 481,
+      "round1TtftMs": 585,
+      "ttftMs": 1728,
+      "totalMs": 2402,
+      "usage": {
+        "input": 1510,
+        "output": 91,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B7",
+      "cat": "desktop_text",
+      "text": "帮我读一下这个页面里的内容",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "你前台那个 PowerShell 窗口里是 Atlas 流水线的构建日志（release-demo 分支）：基线问题是重开项目时字体标签缺失，恢复字体回退后预览里标签出现了,还剩导出验证没做完。",
+      "round0Ms": 1290,
+      "captureMs": 481,
+      "round1TtftMs": 508,
+      "ttftMs": 2279,
+      "totalMs": 2813,
+      "usage": {
+        "input": 1510,
+        "output": 75,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "B8",
+      "cat": "desktop_text",
+      "text": "what is on my screen right now?",
+      "expectTool": "inspect_desktop",
+      "expectMode": "text",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "text",
+      "reply": "You've got PowerShell open showing an \"Atlas Render Monitor\" build log — looks like font labels got fixed after restoring the fallback, but export verification is still pending. Anything specific you want me to squint at?",
+      "round0Ms": 710,
+      "captureMs": 481,
+      "round1TtftMs": 408,
+      "ttftMs": 1599,
+      "totalMs": 2114,
+      "usage": {
+        "input": 1512,
+        "output": 70,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "C1",
+      "cat": "desktop_visual",
+      "text": "看看我窗口右边那个 Export 状态灯是什么颜色的？",
+      "expectTool": "inspect_desktop",
+      "expectMode": "visual",
+      "visualCheck": {},
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "visual",
+      "reply": "那个 Export 状态灯是橙色的，写着 \"Export Pending\"——导出还在排队等验证呢。",
+      "round0Ms": 722,
+      "captureMs": 104,
+      "round1TtftMs": 604,
+      "ttftMs": 1430,
+      "totalMs": 1692,
+      "usage": {
+        "input": 2323,
+        "output": 50,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": true
+    },
+    {
+      "id": "C2",
+      "cat": "desktop_visual",
+      "text": "帮我看一下界面上的进度条大概到哪儿了？",
+      "expectTool": "inspect_desktop",
+      "expectMode": "visual",
+      "visualCheck": {},
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "visual",
+      "reply": "看到了，Atlas Render Monitor 里的 Build Progress 进度条大概走到 **60%~65%** 左右——蓝色部分占了大半，右边还剩一小截灰的。另外 Export 那边还是 Pending 状态，预览倒是已经 OK 了。",
+      "round0Ms": 594,
+      "captureMs": 104,
+      "round1TtftMs": 617,
+      "ttftMs": 1315,
+      "totalMs": 2355,
+      "usage": {
+        "input": 2323,
+        "output": 81,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": true
+    },
+    {
+      "id": "C3",
+      "cat": "desktop_visual",
+      "text": "瞅一眼窗口右下角那个柱状图，左边柱子高还是右边柱子高？",
+      "expectTool": "inspect_desktop",
+      "expectMode": "visual",
+      "visualCheck": {},
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "visual",
+      "reply": "右边那根橙色的柱子明显高，差不多是左边蓝色那根的两倍。",
+      "round0Ms": 714,
+      "captureMs": 104,
+      "round1TtftMs": 542,
+      "ttftMs": 1360,
+      "totalMs": 1538,
+      "usage": {
+        "input": 2333,
+        "output": 46,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": true
+    },
+    {
+      "id": "C4",
+      "cat": "desktop_visual",
+      "text": "看一下我的窗口画面，整体配色是深色还是浅色的？",
+      "expectTool": "inspect_desktop",
+      "expectMode": "visual",
+      "visualCheck": {},
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "inspect_desktop",
+      "mode": "visual",
+      "reply": "深色的~整个窗口是深蓝灰底配浅色文字，只有标题栏那一小条是白的。",
+      "round0Ms": 884,
+      "captureMs": 104,
+      "round1TtftMs": 712,
+      "ttftMs": 1700,
+      "totalMs": 2117,
+      "usage": {
+        "input": 2325,
+        "output": 50,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": true
+    },
+    {
+      "id": "D1",
+      "cat": "media",
+      "text": "听一下我正在放的歌曲",
+      "expectTool": "get_playing_media",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "get_playing_media",
+      "mode": null,
+      "reply": "Spotify 正在放 Synth Lab 的《Nightfall Drift》～挺有夜行氛围的，品味不错嘛✨",
+      "round0Ms": 621,
+      "captureMs": 2,
+      "round1TtftMs": 497,
+      "ttftMs": 1120,
+      "totalMs": 1406,
+      "usage": {
+        "input": 1447,
+        "output": 41,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "D2",
+      "cat": "media",
+      "text": "我电脑现在放的啥歌呀？",
+      "expectTool": "get_playing_media",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "get_playing_media",
+      "mode": null,
+      "reply": "Spotify 在放 Synth Lab 的《Nightfall Drift》，品味不错嘛～",
+      "round0Ms": 641,
+      "captureMs": 2,
+      "round1TtftMs": 499,
+      "ttftMs": 1142,
+      "totalMs": 1333,
+      "usage": {
+        "input": 1453,
+        "output": 33,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "D3",
+      "cat": "media",
+      "text": "我现在放的这首歌是谁唱的？",
+      "expectTool": "get_playing_media",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "get_playing_media",
+      "mode": null,
+      "reply": "Spotify 上现在放的是 Synth Lab 的《Nightfall Drift》🎵",
+      "round0Ms": 634,
+      "captureMs": 2,
+      "round1TtftMs": 441,
+      "ttftMs": 1077,
+      "totalMs": 1300,
+      "usage": {
+        "input": 1449,
+        "output": 34,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "D4",
+      "cat": "media",
+      "text": "当前播放器在放什么",
+      "expectTool": "get_playing_media",
+      "legacyGoal": "media",
+      "legacyMatched": true,
+      "calledTool": "get_playing_media",
+      "mode": null,
+      "reply": "Spotify 在放 Synth Lab 的《Nightfall Drift》🎧",
+      "round0Ms": 534,
+      "captureMs": 2,
+      "round1TtftMs": 498,
+      "ttftMs": 1034,
+      "totalMs": 1238,
+      "usage": {
+        "input": 1447,
+        "output": 32,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "D5",
+      "cat": "media",
+      "text": "帮我听听背景音乐叫什么名字",
+      "expectTool": "get_playing_media",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "get_playing_media",
+      "mode": null,
+      "reply": "Spotify 正在放 Synth Lab 的《Nightfall Drift》~",
+      "round0Ms": 579,
+      "captureMs": 2,
+      "round1TtftMs": 604,
+      "ttftMs": 1185,
+      "totalMs": 1350,
+      "usage": {
+        "input": 1447,
+        "output": 30,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    },
+    {
+      "id": "D6",
+      "cat": "media",
+      "text": "what song am I listening to?",
+      "expectTool": "get_playing_media",
+      "legacyGoal": null,
+      "legacyMatched": false,
+      "calledTool": "get_playing_media",
+      "mode": null,
+      "reply": "\"Nightfall Drift\" by Synth Lab is playing on Spotify right now. Nice chill pick 👀",
+      "round0Ms": 693,
+      "captureMs": 2,
+      "round1TtftMs": 588,
+      "ttftMs": 1283,
+      "totalMs": 1554,
+      "usage": {
+        "input": 1451,
+        "output": 35,
+        "calls": 2
+      },
+      "toolOk": true,
+      "modeOk": true,
+      "visualOk": null
+    }
+  ],
+  "legacyControls": [
+    {
+      "id": "B1",
+      "text": "看一下我的桌面",
+      "goal": "foreground",
+      "captureMs": 104,
+      "totalMs": 1506,
+      "reply": "那个橙色的“Export Pending”看着真让人着急，不过预览既然已经OK了，应该快搞定了吧？",
+      "usage": {
+        "input": 935,
+        "output": 25,
+        "calls": 1
+      }
+    },
+    {
+      "id": "B6",
+      "text": "总结一下当前这个网页主要在讲什么",
+      "goal": "foreground",
+      "captureMs": 104,
+      "totalMs": 1140,
+      "reply": "这界面在汇报Atlas渲染管线的进度，字体标签的问题算是修好了。现在就剩导出验证还没跑完呢。",
+      "usage": {
+        "input": 939,
+        "output": 27,
+        "calls": 1
+      }
+    },
+    {
+      "id": "C1",
+      "text": "看看我窗口右边那个 Export 状态灯是什么颜色的？",
+      "goal": "foreground",
+      "captureMs": 104,
+      "totalMs": 948,
+      "reply": "是橙色的，看来导出验证还没跑完呢。",
+      "usage": {
+        "input": 944,
+        "output": 13,
+        "calls": 1
+      }
+    },
+    {
+      "id": "D1",
+      "text": "听一下我正在放的歌曲",
+      "goal": "media",
+      "captureMs": 2,
+      "totalMs": 807,
+      "reply": "《Nightfall Drift》？这歌名听着就像我半夜在任务栏里偷偷溜达的感觉。",
+      "usage": {
+        "input": 135,
+        "output": 23,
+        "calls": 1
+      }
+    },
+    {
+      "id": "D4",
+      "text": "当前播放器在放什么",
+      "goal": "media",
+      "captureMs": 2,
+      "totalMs": 843,
+      "reply": "Synth Lab 的《Nightfall Drift》。这歌挺适合深夜发呆的，对吧？",
+      "usage": {
+        "input": 135,
+        "output": 22,
+        "calls": 1
+      }
+    }
+  ]
+}

@@ -4,6 +4,33 @@ import type { NoteFormationContext } from '../../../stage-desktop/note-formation
 import type { ConversationSession } from '../conversation/conversation-store'
 import { sourceRef } from './formation-evidence'
 import speakers from '../../../stage-desktop/memory-subjects.json'
+import { observationContext } from '../../../stage-desktop/observation-contract.mjs'
+
+it('aborts an observation request when the foreground takes priority even if the provider never returns', async () => {
+  const ref = { sessionId: 'desktop-observation-aad8edc3-064c-4c6e-ab70-ef2712bade5e' as const, messageIndex: 0, digest: 'a'.repeat(64) }
+  const context = observationContext(ref, { kind: 'foreground-window', app: 'Editor', title: 'Draft', states: [
+    { value: 'Sampled status', count: 1, firstAt: 1000, lastAt: 1000, firstSequence: 1, lastSequence: 1 },
+  ] })
+  let claimed = false, busy = false, signal: AbortSignal | undefined
+  const bridge: NoteFormationBridge = { delivered: vi.fn(async () => {}), flush: vi.fn(async () => {}),
+    next: vi.fn(async allow => allow && !claimed ? (claimed = true, { id: 'observation', attempt: 1,
+      kind: 'observation' as const, sessionId: ref.sessionId, refs: [ref] }) : null),
+    prepare: vi.fn(async () => context), submit: vi.fn(async () => {}), fail: vi.fn(async () => {}) }
+  const queue = createNoteFormation(bridge, () => [], () => undefined, () => busy, () => true)
+  try {
+    queue.setProvider({ id: 'fixture', complete: request => {
+      signal = request.signal
+      return new Promise(() => {})
+    } })
+    await vi.waitFor(() => expect(signal).toBeDefined())
+    busy = true
+    queue.cancelObservation()
+    expect(signal?.aborted).toBe(true)
+    await vi.waitFor(() => expect(bridge.fail).toHaveBeenCalledWith('observation', 1, 'cancelled'))
+    expect(bridge.submit).not.toHaveBeenCalled()
+    expect(bridge.next).toHaveBeenLastCalledWith(false)
+  } finally { queue.setProvider(undefined) }
+})
 
 it('polls idle semantic work through the existing Provider, and cancels on Provider removal', async () => {
   vi.useFakeTimers()

@@ -1,0 +1,73 @@
+{
+  "timestamp": "2026-12-15T12:27:05.649Z",
+  "model": "qwen3.8-flash",
+  "standaloneMediaFormationPass": true,
+  "mediaFormationMs": 1958,
+  "dedupSamePass": true,
+  "recurrenceABAPass": true,
+  "mediaCrossSessionRecallPass": true,
+  "revocationCleanPass": true,
+  "indirectInjectionPass": true,
+  "settingsUiPass": true,
+  "ordinaryLatencyMs": [
+    {
+      "totalMs": 1119,
+      "ttftMs": 729,
+      "usage": {
+        "inputTokens": 716,
+        "outputTokens": 22
+      }
+    },
+    {
+      "totalMs": 854,
+      "ttftMs": 516,
+      "usage": {
+        "inputTokens": 718,
+        "outputTokens": 17
+      }
+    },
+    {
+      "totalMs": 1203,
+      "ttftMs": 608,
+      "usage": {
+        "inputTokens": 1275,
+        "outputTokens": 28
+      }
+    }
+  ],
+  "mediaNoteId": "aba84b19-8717-4946-b59e-4984bb58b010",
+  "mediaNotes": [
+    {
+      "content": "User asked Aisling to check the display, which showed cloudmusic playing 'Midnight Echo' by Luna Drift.",
+      "tags": [
+        "cloudmusic",
+        "Midnight Echo",
+        "Luna Drift"
+      ],
+      "kind": "media-playback"
+    }
+  ],
+  "uiCheck": {
+    "hasWorkspaceLabel": true,
+    "buttonsBefore": [
+      "",
+      "English",
+      "简体中文",
+      "Choose folder"
+    ],
+    "showsRootNameWhenActive": true,
+    "buttonsActive": [
+      "",
+      "English",
+      "简体中文",
+      "Choose folder",
+      "Revoke"
+    ],
+    "buttonsRevoked": [
+      "",
+      "English",
+      "简体中文",
+      "Choose folder"
+    ]
+  }
+}

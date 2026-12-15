@@ -787,5 +787,6 @@ export function createAutonomousController(options: {
   }
 
   return { tick, tickVisual, requestFreshContext,
+    getHotSnapshot: (maxAgeMs: number) => state.enabled && latest && now() - latest.capturedAt <= maxAgeMs ? latest : undefined,
     setVisualEnabled, setEvidencePermissions, noteHumanInteraction, setEnabled, setObserverStatus, setPreference, syncHistorySetting, invalidate }
 }

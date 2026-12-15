@@ -19,9 +19,12 @@ test('mirror aligns all Notes, real edges, changes, stable paths, deletions and 
   const { vault, root, mirror } = await fixture()
   await fs.writeFile(path.join(vault, 'keep.md'), 'outside')
   const notes = [{ id: 'a', content: '标题 [[fake]]\n```\n正文', uncertainty: '[[not-a-relation]]', status: 'superseded', createdAt: 1 },
-    { id: 'b', content: '另一条', status: 'active' }, { id: 'isolated', content: '孤立' }]
+    { id: 'b', content: '另一条', status: 'active' }, { id: 'isolated', content: '孤立' },
+    { id: 'window', subject: 'desktop-display', content: 'private display' },
+    { id: 'derived', content: 'private context', contextEvidence: [{ sessionId: 'desktop-observation-' + randomUUID() }] }]
   const relation = { source: 'a', target: 'b', type: 'CONTINUES', key: 'one', status: 'active' }
-  const snapshot = { notes, relations: [relation, relation, { ...relation, key: 'dangling', target: 'missing' }] }
+  const snapshot = { notes, relations: [relation, relation, { ...relation, key: 'dangling', target: 'missing' },
+    { ...relation, key: 'private', target: 'window', reason: 'private display' }] }
   assert.equal((await mirror.sync(snapshot)).written, 3)
   const names = await filenames(root)
   const a = names.find(n => n.startsWith('标题'))
@@ -30,6 +33,7 @@ test('mirror aligns all Notes, real edges, changes, stable paths, deletions and 
   assert(text.includes(`[[Aisling Memory/${b.slice(0, -3)}]]`))
   assert.equal(text.match(/- CONTINUES/g).length, 1)
   assert(!text.includes('missing'))
+  assert(!text.includes('private display'))
   assert(text.includes('status: "superseded"'))
   assert(text.includes('````\n标题 [[fake]]'))
   assert(!text.split('---')[1].includes('not-a-relation'))

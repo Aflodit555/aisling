@@ -25,32 +25,19 @@ describe('explicit interaction preference commands', () => {
 })
 
 it.each([
-  ['看一下我现在的桌面。', 'foreground'], ['看看我现在在干什么？', 'foreground'], ['你看看我当前的屏幕。', 'foreground'],
-  ['What am I doing on my desktop?', 'foreground'], ['Take a look at my screen.', 'foreground'],
-  ['看一下当前网页。', 'current-page'], ['帮我看看这个页面在讲什么。', 'current-page'], ['解释一下我现在打开的网页。', 'current-page'],
-  ['What is this webpage about?', 'current-page'],
-  ['看一下我现在的桌面在干什么。', 'foreground'],
-  ['看一下我现在打开的网页，告诉我它主要在讲什么。', 'current-page'],
-  ['你听听现在我桌面在放的是什么音乐', 'media'],
-  ['现在播放的是什么音乐？', 'media'], ['这首歌叫什么？', 'media'], ['当前播放器在放什么？', 'media'],
-  ['What song is playing?', 'media'],
-  ['我刚才都在做什么？', 'recent-activity'], ['最近在电脑上做了什么？', 'recent-activity'],
-])('recognizes the explicit environment request %s', (text, goal) => {
+  ['我刚才都在做什么？', 'recent-activity'],
+  ['最近在电脑上做了什么？', 'recent-activity'],
+])('recognizes recent-activity requests %s', (text, goal) => {
   expect(recognizeEnvironmentGoal(text)).toBe(goal)
 })
 
 it.each([
+  '看一下我现在的桌面。', '看看我现在在干什么？', '你看看我当前的屏幕。',
+  'What am I doing on my desktop?', 'Take a look at my screen.',
+  '看一下当前网页。', '帮我看看这个页面在讲什么。', 'What is this webpage about?',
+  '你听听现在我桌面在放的是什么音乐', '现在播放的是什么音乐？', 'What song is playing?',
   '我喜欢这首歌', '不要看一下我现在的桌面', '“看一下我现在的桌面。”', '`what song is playing?`',
-  '请解释「看一下我现在的桌面」这句话', 'This page looks interesting.', 'screen?', '你能看见吗？',
-  '看一下我现在的桌面，并告诉我现在播放的是什么音乐', 'Look at my screen and explain what song is playing.',
-  'What song is playing in the film?', 'If I say: look at my screen, what happens?', '帮我搜索关于网页的教程',
   '不对，你再听一下', '你记得我上一首放的歌是什么吗？', '你听听我明天要放的音乐',
-])('leaves an ambiguous or quoted environment expression on ordinary Chat %s', text => {
+])('routes live desktop/webpage/media and ordinary expressions to LLM tool calling instead of regex bypass: %s', text => {
   expect(recognizeEnvironmentGoal(text)).toBeUndefined()
-})
-
-it('rechecks current media only when the immediately preceding question names current playback', () => {
-  expect(recognizeEnvironmentGoal('不对，你再听一下', '你听听现在我桌面在放的是什么音乐')).toBe('media')
-  expect(recognizeEnvironmentGoal('不对，你再听一下', '听说你喜欢音乐')).toBeUndefined()
-  expect(recognizeEnvironmentGoal('他说“不对，你再听一下”', 'What song is playing?')).toBeUndefined()
 })

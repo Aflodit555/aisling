@@ -46,7 +46,7 @@ export type {
   SpeechStreamKind,
   SpeechStreamSink,
 } from './speech'
-export type { Tool, ToolCapability } from './tool'
+export type { Tool, ToolCapability, ToolExecutionContext, ToolObservation, ToolResult } from './tool'
 export { toToolDefinition } from './tool'
 export type { ImageInput, VisionCapability, VisionProvider, VisionRequest, VisualObservation } from './vision'
 

@@ -3,11 +3,14 @@ const path = require('node:path')
 const { randomUUID } = require('node:crypto')
 const { createNoteV2Store } = require('./memory-database/store.cjs')
 const { uuid, validNoteV2Operation, validRuntimeOperation, validRelationOperation, MAX_CONTEXT_EVIDENCE, operationFingerprint } = require('./memory-database/note-v1.cjs')
-const { messageDigest, readConversationSessions, sourceMessageLookup } = require('./memory-evidence.cjs')
+const { messageDigest, readConversationSessions, sourceMessageLookup, observationRecords, observationRef } = require('./memory-evidence.cjs')
+const { createObservationCollector } = require('./desktop-observation-memory.cjs')
+const { isObservationId, isObservationRef, observationKey, observationSubject, observationRetentionMs, observationLimit,
+  observationIntervalMs, observationContext, observationTerms, observationField, observationText } = require('./observation-contract.mjs')
 const { hash, sourceKey } = require('./memory-database/erasure.cjs')
 const { createMemoryLifecycle } = require('./memory-lifecycle.cjs')
 const { formationInput, parseNoteProposals, parseNoteBatch, limits } = require('./note-formation-contract.mjs')
-const { safeText } = require('./memory-text.mjs')
+const { eligibleConversationEvidence, rankNoteHeads, safeText, terms } = require('./memory-text.mjs')
 const { createOrganizationIndex, authorizeOrganization, sameRecognition, planNoteRelation } = require('./note-organization-v2.mjs')
 const { organizationInput, parseSemanticRelations, semanticRelationPlan, semanticLimits, refKey } = require('./note-semantic-contract.mjs')
 const { discoverCandidates, buildNoteEmbeddingText, projectionVersion } = require('./note-candidates.mjs')
@@ -16,6 +19,8 @@ const speakers = require('./memory-subjects.json')
 const { databasePath, migratedJournal, readMigration, assertMemoryAuthority } = require('./memory-authority.cjs')
 const { formationFailure, validFormationFailure, automaticFormationRetry } = require('./note-formation-errors.mjs')
 
+
+const observationDispatchWindowMs = 15 * 60_000
 
 const id = value => typeof value === 'string' && /^[\w-]{1,128}$/.test(value)
 const evidenceRef = ref => ref && Object.keys(ref).sort().join(',') === 'digest,messageIndex,sessionId'
@@ -41,7 +46,7 @@ function check(value, code) {
 
 function registerNotes(next, notes) {
   const jobs = next.organization.tasks
-  for (const note of notes) if (!jobs.some(task => task.id === note.id && task.version === note.version))
+  for (const note of notes) if (note.subject !== observationSubject && !jobs.some(task => task.id === note.id && task.version === note.version))
     jobs.push({ id: note.id, version: note.version, status: 'pending', attempts: 0 })
   const latest = new Map()
   for (const task of jobs.filter(task => task.status !== 'pending')) {
@@ -56,6 +61,8 @@ function registerNotes(next, notes) {
 function createNoteFormationService({ profile, resources, readData: readRawData, writeData, consent,
   autonomous = false, authorize = (proposal, _command, context) => autonomous && authorizeOrganization(proposal, context),
   recallConsent = consent, reviewConsent = consent, archive = undefined, now = Date.now,
+  observationGrant = () => undefined, observationActive = () => false,
+  observationAdmission, observationDiagnostic,
   embeddingConfig = () => undefined, embeddingRequest = embed,
   report = (_event, _detail) => {} }) {
   assertMemoryAuthority(profile, true)
@@ -76,7 +83,7 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
   }, event => {
     if (event === 'ready') workerEpoch++
     if (event === 'ready' || event === 'exit') recallVersion = randomUUID()
-  }, { readData, isSubjectConfirmed: confirmed })
+  }, { readData, isSubjectConfirmed: subject => confirmed(subject) || subject === observationSubject, canUseObservation })
   const file = path.join(profile, 'note-formation-jobs.v1.json')
   let state = { version: 1, progress: {}, batches: [] }
   try {
@@ -84,6 +91,8 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     check(Buffer.byteLength(raw) <= 2_000_000, 'formation-job-limit')
     const stored = JSON.parse(raw)
     check(stored.version === 1 && stored.progress && Array.isArray(stored.batches), 'invalid-formation-jobs')
+    check(stored.lastObservationAttempt === undefined || Number.isSafeInteger(stored.lastObservationAttempt)
+      && stored.lastObservationAttempt >= 0, 'invalid-formation-jobs')
     check(stored.batches.every(batch => (batch.autoRetries === undefined || batch.autoRetries === 0 || batch.autoRetries === 1)
       && (batch.retryAt === undefined || Number.isSafeInteger(batch.retryAt) && batch.retryAt >= 0)
       && (batch.retryAt === undefined || batch.status === 'failed' && batch.autoRetries === 1
@@ -169,11 +178,13 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     }
   })
 
+  const observationCollector = createObservationCollector(now, observationDiagnostic)
   let serial = Promise.resolve()
   let closing = false, synchronized = -1
   let snapshotRead, publishedRecall
   const headIndex = createOrganizationIndex(store, () => recallVersion, () => sourceMessageLookup(readData()))
   let organizationTimer
+  let lastObservationMaintenance = -Infinity
   let embeddingRunning = false, embeddingAbort
   let embeddingGeneration = 0
   const queryVectors = new Map()
@@ -244,9 +255,168 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     return privacy.sanitizedData(readRawData())
   }
 
+  const observationBatch = batch => isObservationId(batch?.sessionId)
+
+  function grantKeys() {
+    const grant = observationGrant()
+    if (!grant) return []
+    if (grant.version !== 2) return [hash(grant)]
+    return [hash([grant.version, grant.recipient, grant.id]),
+      ...(grant.legacy ? [hash({ ...grant.legacy, recipient: grant.recipient, id: grant.id })] : [])]
+  }
+
+  function grantKey() {
+    const keys = grantKeys()
+    return keys.length ? hash(keys) : undefined
+  }
+
+  function canUseObservation(row) {
+    return !!row && observationActive() && grantKeys().includes(row.grant)
+      && row.states.at(-1).lastAt <= now() && now() - row.states.at(-1).lastAt < observationRetentionMs
+  }
+
+  function observationEmbeddingAuthorized(config) {
+    if (!config?.endpoint || !observationActive()) return false
+    const grant = observationGrant()
+    if (grant?.version !== 2 || typeof grant.recipient !== 'string') return false
+    try {
+      const parsed = JSON.parse(grant.recipient)
+      const authorizedHost = Array.isArray(parsed) && typeof parsed[1] === 'string' ? new URL(parsed[1]).hostname : ''
+      return !!authorizedHost && new URL(config.endpoint).hostname === authorizedHost
+    } catch { return false }
+  }
+
+  function expireObservations() {
+    const raw = readRawData()
+    if (!raw[observationKey]) return
+    const keys = grantKeys()
+    const pending = privacy.pending()
+    const data = pending ? privacy.sanitizedData(raw) : raw
+    const rows = observationRecords(data)
+    const expired = rows.filter(row =>
+      isObservationId(row.id) && (!keys.includes(row.grant) || now() - row.states.at(-1).lastAt >= observationRetentionMs))
+    if (expired.length) {
+      privacy.eraseObservations(expired)
+      for (const row of expired) observationDiagnostic?.('candidate', keys.includes(row.grant) ? 'expired' : 'revoked')
+      return
+    }
+    if (!pending) {
+      // A never-proposed candidate has no Worker dependencies. Keep its body only for the dispatch window.
+      const kept = rows.filter(row => now() - row.states.at(-1).lastAt < observationDispatchWindowMs
+        || state.batches.some(batch => batch.sessionId === row.id && batch.items?.some(item =>
+          ['proposed', 'applied', 'outcome-unknown'].includes(item.status))))
+      if (kept.length !== rows.length) {
+        writeData({ ...data, [observationKey]: JSON.stringify(kept) })
+        observationDiagnostic?.('candidate', 'expired', rows.length - kept.length)
+      }
+    }
+  }
+
+  function acceptObservation(sample) {
+    if (closing) return
+    observationDiagnostic?.('entry', 'received')
+    const admission = observationAdmission?.()
+    const grant = admission ? admission.grant : consent() && observationActive() ? observationGrant() : undefined
+    const status = admission?.status.state ?? (grant?.version === 2 ? 'enabled' : 'not-authorized')
+    observationDiagnostic?.('entry', status)
+    if (status !== 'enabled') { observationCollector.interrupt(); return }
+    const record = observationCollector.observe(sample, grant)
+    if (!record) return
+    observationDiagnostic?.('aggregation', 'generated')
+    try {
+      expireObservations()
+      if (privacy.pending() || !canUseObservation(record)) {
+        observationDiagnostic?.('candidate', privacy.pending() ? 'erasure-pending' : 'source-changed')
+        return
+      }
+      const data = readRawData()
+      const rows = observationRecords(data)
+      const signature = row => JSON.stringify(row.states.map(state => state.value))
+      const at = record.states.at(-1).lastAt
+      const waiting = rows.filter(row => at - row.states.at(-1).lastAt < observationDispatchWindowMs
+        && !state.batches.some(batch => batch.sessionId === row.id)).length
+      if (rows.length >= observationLimit || waiting >= 4) {
+        observationDiagnostic?.('candidate', 'capacity')
+        return
+      }
+      if (rows.some(row => at - row.states.at(-1).lastAt < 10_000
+        || row.scope === record.scope && signature(row) === signature(record))) {
+        observationDiagnostic?.('candidate', 'deduplicated')
+        return
+      }
+      writeData({ ...data, [observationKey]: JSON.stringify([...rows, record]) })
+      observationDiagnostic?.('candidate', 'persisted')
+    } catch (error) {
+      observationDiagnostic?.('candidate', formationFailure(error, 'source').code)
+      report('observation-source-unavailable', { code: error.code ?? 'observation' })
+    }
+  }
+
+  const normalizedObs = value => value.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/gu, '#clock').replace(/\s+/gu, ' ').trim().toLowerCase()
+
+  function recordInteractiveObservation(input) {
+    if (closing || !input || typeof input !== 'object') return { accepted: false, reason: 'invalid' }
+    const admission = observationAdmission?.()
+    const grant = admission ? admission.grant : consent() && observationActive() ? observationGrant() : undefined
+    const status = admission?.status.state ?? (grant?.version === 2 ? 'enabled' : 'not-authorized')
+    if (status !== 'enabled' || grant?.version !== 2) return { accepted: false, reason: 'not-authorized' }
+    const grantKey = hash([grant.version, grant.recipient, grant.id])
+    const kind = input.kind === 'media' ? 'media-playback' : input.kind === 'desktop' ? 'foreground-window' : undefined
+    if (!kind) return { accepted: false, reason: 'invalid-kind' }
+    const at = Number.isSafeInteger(input.observedAt) && input.observedAt > 0 && input.observedAt <= now() + 5000
+      ? Math.min(input.observedAt, now()) : now()
+    const safeApp = observationField(String(input.app ?? ''), 100)
+    const safeTitle = observationField(String(input.title ?? ''), 200)
+    if (!safeApp || !safeTitle) return { accepted: false, reason: 'filtered' }
+    let value
+    let scope
+    if (kind === 'media-playback') {
+      const safeArtist = input.artist ? observationField(String(input.artist), 120) : undefined
+      value = observationText(`Playing: ${safeTitle}${safeArtist ? ` — ${safeArtist}` : ''} (${safeApp})`)
+      scope = hash(['media-playback', safeApp, safeTitle, safeArtist ?? ''])
+    } else {
+      const rawText = typeof input.excerpt === 'string' && input.excerpt.trim() ? input.excerpt : `${safeApp}: ${safeTitle}`
+      value = observationText(rawText)
+      scope = hash([typeof input.sourceStamp === 'string' && input.sourceStamp ? input.sourceStamp : 'interactive-desktop', safeApp, safeTitle])
+    }
+    if (!value) return { accepted: false, reason: 'filtered' }
+    const record = {
+      kind,
+      id: 'desktop-observation-' + randomUUID(),
+      grant: grantKey,
+      scope,
+      app: safeApp,
+      title: safeTitle,
+      endedBy: 'interactive',
+      states: [{ value, firstAt: at, lastAt: at, firstSequence: 1, lastSequence: 1, count: 1 }],
+    }
+    try {
+      expireObservations()
+      if (privacy.pending() || !canUseObservation(record)) return { accepted: false, reason: 'not-authorized' }
+      const data = readRawData()
+      const rows = observationRecords(data)
+      if (rows.length >= observationLimit) return { accepted: false, reason: 'capacity' }
+      const normVal = normalizedObs(value)
+      const dedupWindowMs = 10 * 60_000
+      // Only deduplicate against the most recent observation of the same kind so A -> B -> A recurrences are preserved.
+      const latestOfKind = [...rows].reverse().find(row => row.kind === kind)
+      const duplicate = !!latestOfKind && latestOfKind.app === safeApp && latestOfKind.title === safeTitle
+        && Math.abs(at - latestOfKind.states.at(-1).lastAt) < dedupWindowMs
+        && normalizedObs(latestOfKind.states.at(-1).value) === normVal
+      if (duplicate) return { accepted: false, reason: 'deduplicated' }
+      writeData({ ...data, [observationKey]: JSON.stringify([...rows, record]) })
+      observationDiagnostic?.('candidate', 'persisted')
+      return { accepted: true, id: record.id }
+    } catch (error) {
+      report('observation-source-unavailable', { code: error.code ?? 'observation' })
+      return { accepted: false, reason: 'error' }
+    }
+  }
+
   async function ready() {
     check(!closing, 'formation-closing')
     privacy.readJournal()
+    expireObservations()
     try {
       await store.open()
       if (synchronized !== workerEpoch) {
@@ -268,6 +438,7 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
   function current(batchId, attempt) {
     const batch = state.batches.find(row => row.id === batchId)
     check(consent() && batch?.status === 'running' && batch.attempts === attempt, 'stale-formation-attempt')
+    if (observationBatch(batch)) resolveObservation(batch)
     return batch
   }
 
@@ -298,6 +469,7 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
   function retryReason(batch) {
     if (!['failed', 'settling'].includes(batch.status)) return 'not-failed'
     if (!consent() && !(batch.status === 'settling' && batch.items?.some(item => item.approved) && reviewConsent())) return 'formation-disabled'
+    if (observationBatch(batch) && batch.status === 'failed') return 'attempt-limit'
     try {
       const lookup = sourceMessageLookup(readData())
       if (!batch.evidence.length || !batch.evidence.every(ref => lookup(ref) && safeText(lookup(ref).content))) return 'source-changed'
@@ -349,12 +521,75 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
   function evidenceFor(refs, currentCount, lookup) {
     return refs.map((ref, i) => {
       const message = lookup(ref)
-      check(message && safeText(message.content), 'source-changed')
+      check(message && message.kind !== 'observation' && safeText(message.content), 'source-changed')
       return { ref, message, scope: i < currentCount ? 'current' : 'history' }
     })
   }
 
+  function resolveObservation(batch) {
+    const [ref] = batch.evidence
+    const row = sourceMessageLookup(readData())(ref)?.observation
+    check(batch.evidence.length === 1 && ref.sessionId === batch.sessionId && canUseObservation(row), 'source-changed')
+    return row
+  }
+
+  async function prepareObservation(batch) {
+    const row = resolveObservation(batch)
+    const data = readData()
+    const words = new Set(observationTerms([row.title, ...row.states.map(state => state.value)].join(' ')))
+    const overlap = text => {
+      const anchors = observationTerms(text).filter(word => words.has(word))
+      return anchors.length >= 2 || anchors.some(word => word.length >= 7) ? anchors.length : 0
+    }
+    const reports = readConversationSessions(data).slice(-8).flatMap(session => {
+      const first = Math.max(0, session.messages.length - 24)
+      return session.messages.slice(first).flatMap((message, index) => {
+        if (message.role !== 'user' || !eligibleConversationEvidence(message)
+          || message.content.length > 480 || !id(session.id) || isObservationId(session.id)) return []
+        const score = overlap(message.content)
+        if (!score) return []
+        return [{ at: message.createdAt ?? session.updatedAt ?? 0, score,
+          ref: { sessionId: session.id, messageIndex: first + index, digest: messageDigest(message) } }]
+      })
+    }).sort((a, b) => b.score - a.score || b.at - a.at).slice(0, 2)
+    const lookup = sourceMessageLookup(data)
+    const pool = await headIndex()
+    const candidates = rankNoteHeads([...words].join(' '), pool.heads.filter(head => head.cumulativeEvidence.length <= 12
+      && overlap([head.note.content, ...(head.note.tags ?? [])].join(' ')) && head.grounds.evidence.every(ref =>
+        isObservationRef(ref) ? canUseObservation(lookup(ref)?.observation) : lookup(ref)?.role === 'user')))
+      .slice(0, 2).map(({ note, grounds, cumulativeEvidence }) => ({
+        id: note.id, version: note.version, grounds: grounds.evidence.slice(0, 2), evidence: cumulativeEvidence,
+      }))
+    current(batch.id, batch.attempts)
+    editBatch(batch.id, currentJob => {
+      currentJob.prepared = { refs: [...batch.evidence, ...reports.map(report => report.ref)], candidates }
+    })
+    const { context } = await reconstruct(state.batches.find(job => job.id === batch.id))
+    return context
+  }
+
+  /** @returns {Promise<{context: import('./note-formation-contract.mjs').NoteFormationContext,
+   * dependencies: import('./memory-database/store').EvidenceRef[]}>} */
   async function reconstruct(batch) {
+    if (observationBatch(batch)) {
+      const row = resolveObservation(batch)
+      const { refs, candidates } = batch.prepared
+      const lookup = sourceMessageLookup(readData())
+      const dependencies = [...refs, ...candidates.flatMap(candidate => candidate.evidence)]
+      check(dependencies.every(ref => lookup(ref) && (!isObservationRef(ref) || canUseObservation(lookup(ref).observation))), 'source-changed')
+      const reports = refs.slice(1).map(ref => {
+        const message = lookup(ref)
+        check(message?.role === 'user', 'source-changed')
+        return { ref, text: message.content, at: message.createdAt }
+      })
+      const related = await Promise.all(candidates.map(async candidate => {
+        const version = await store.getRevision(candidate.id, candidate.version)
+        check(version?.snapshot.status === 'active' && candidate.grounds.every(ref => version.grounds.evidence.some(ground =>
+          sourceKey(ground) === sourceKey(ref))), 'source-changed')
+        return { note: version.snapshot, grounds: candidate.grounds.map(ref => ({ ref, text: lookup(ref).content })) }
+      }))
+      return { context: observationContext(batch.evidence[0], row, reports, related), dependencies }
+    }
     const { refs, candidates } = batch.prepared
     const notes = []
     /** @type {Record<string, import('./memory-database/store').EvidenceRef[]>} */
@@ -400,6 +635,18 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     return plan ? [{ ...plan, operationId: randomUUID(), action: 'LINK' }] : []
   }
 
+  function observationRelations(proposal, item) {
+    const link = proposal.navigation
+    if (!link) return []
+    const endpoints = [{ id: item.noteId, version: 1 }, link.note].sort((a, b) => a.id.localeCompare(b.id))
+    return [{ action: 'LINK', type: 'ASSOCIATED_WITH', order: 'unknown', basis: 'inferred', method: 'semantic',
+      operationId: randomUUID(), from: endpoints[0].id, to: endpoints[1].id,
+      fromVersion: endpoints[0].version, toVersion: endpoints[1].version,
+      reason: 'Navigation between two original sources with a shared literal anchor.',
+      uncertainty: 'A shared anchor does not establish event identity, chronology or causation.',
+      scope: link.anchor, sources: { evidence: link.evidence } }]
+  }
+
   async function commitRelations(commands) {
     const outcomes = []
     for (const command of commands ?? []) {
@@ -423,16 +670,21 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
   }
 
   function finishItem(batchId, index, status, reason, result, relations = undefined) {
+    let observed = false
     editBatch(batchId, (batch, next) => {
+      observed = observationBatch(batch)
       const item = batch.items[index]
       item.status = status
       item.reason = reason
       if (result) item.result = result.affectedNotes
       if (relations) item.relations = relations
-      if (result && autonomous) registerNotes(next, result.affectedNotes)
-      if (result && autonomous) next.embeddingPriority = [...new Set([...result.affectedNotes.map(note => note.id), ...(next.embeddingPriority ?? [])])].slice(0,64)
+      if (result && autonomous && !observationBatch(batch)) {
+        registerNotes(next, result.affectedNotes)
+        next.embeddingPriority = [...new Set([...result.affectedNotes.map(note => note.id), ...(next.embeddingPriority ?? [])])].slice(0,64)
+      }
       if (status !== 'review' && status !== 'outcome-unknown') delete item.wire
     })
+    if (observed) observationDiagnostic?.('write', reason)
   }
 
   async function settle(batch) {
@@ -451,14 +703,16 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
         }
 
         const { context, dependencies } = await reconstruct(batch)
-        const proposal = parseNoteProposals(JSON.stringify({ items: [item.wire] }), context)[0]
+        const observed = context.mode === 'observation'
+        const proposal = parseNoteProposals(JSON.stringify(observed && context.observation.source.kind === 'desktop-window'
+          ? item.wire : { items: [item.wire] }), context)[0]
         const command = commandFor(proposal, item, dependencies)
         check(validRuntimeOperation(command) && operationFingerprint(command) === item.fingerprint, 'invalid-proposal')
         if (!allowed() || privacy.pending()) return false
-        const candidates = !item.approved ? await headIndex() : undefined
-        if (!proposal.draft.confirmed || !confirmed(proposal.draft.meaning.subject)
+        const candidates = !observed && !item.approved ? await headIndex() : undefined
+        if (!observed && (!proposal.draft.confirmed || !confirmed(proposal.draft.meaning.subject)
           || (!item.approved && authorize(proposal, command, { heads: candidates.heads,
-            complete: candidates.complete, lookup: sourceMessageLookup(readData()) }) !== true)) {
+            complete: candidates.complete, lookup: sourceMessageLookup(readData()) }) !== true))) {
           finishItem(batch.id, index, 'review', candidates && !candidates.complete ? 'index-incomplete' : 'review-required')
         } else {
           if (proposal.target) {
@@ -500,12 +754,21 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
 
   const recallReadable = generation => !closing && recallConsent() && generation === recallVersion
     && store.status() === 'ready' && !privacy.pending()
-  const conversationFingerprint = () => hash([readRawData()['aisling.conversations.v1']])
+  const conversationFingerprint = (data = readRawData()) => hash([data['aisling.conversations.v1']])
 
   function recallCurrent(version) {
     try {
-      return !!publishedRecall && version === publishedRecall.version && recallReadable(publishedRecall.generation)
-        && conversationFingerprint() === publishedRecall.conversation
+      if (!publishedRecall || version !== publishedRecall.version || !recallReadable(publishedRecall.generation)) return false
+      const data = readRawData()
+      if (conversationFingerprint(data) !== publishedRecall.conversation) return false
+      if (!publishedRecall.observationGrant) return true
+      if (!observationActive() || publishedRecall.observationGrant !== grantKey() || now() >= publishedRecall.observationExpiry) return false
+      const rows = new Map()
+      for (const row of observationRecords(data)) rows.set(row.id, rows.has(row.id) ? undefined : row)
+      return publishedRecall.observationRefs.every(ref => {
+        const row = rows.get(ref.sessionId)
+        return canUseObservation(row) && observationRef(row).digest === ref.digest
+      })
     } catch { return false }
   }
 
@@ -517,10 +780,43 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     const pool = await headIndex()
     if (!recallReadable(generation) || conversationFingerprint() !== conversation) return { reason: 'snapshot-changed' }
     if (!pool.complete) return { reason: 'index-incomplete' }
-    const notes = pool.heads.map(({ note, grounds }) => ({ note, grounds }))
+    const displayHeads = pool.heads.filter(head => head.note.subject === observationSubject)
+    const activeGrant = displayHeads.length && observationActive() ? grantKey() : undefined
+    const observations = new Map()
+    const lookup = sourceMessageLookup(readData())
+    if (activeGrant) {
+      for (const head of displayHeads) {
+        const row = lookup(head.grounds.evidence.find(isObservationRef))?.observation
+        if (canUseObservation(row)) observations.set(head.note.id, row)
+      }
+    }
+    let observationExpiry = Infinity
+    const observationRefs = new Map()
+    const formationTimes = new Map(state.batches.filter(observationBatch).flatMap(batch =>
+      (batch.items ?? []).filter(item => item.formedAt).map(item => [item.noteId, item.formedAt])))
+    const notes = pool.heads.flatMap(({ note, grounds, cumulativeEvidence }) => {
+      if (note.subject !== observationSubject) return [{ note, grounds }]
+      const row = observations.get(note.id)
+      if (!row) return []
+      const refs = cumulativeEvidence.filter(isObservationRef)
+      if (!refs.every(ref => canUseObservation(lookup(ref)?.observation))) return []
+      refs.forEach(ref => observationRefs.set(refKey(ref), ref))
+      const observedThrough = row.states.at(-1).lastAt
+      observationExpiry = Math.min(observationExpiry, observedThrough + observationRetentionMs)
+      const sources = grounds.evidence.map(lookup)
+      if (sources.some(source => !source)) return []
+      const reports = sources.filter(source => source.role === 'user')
+        .map(message => ({ reportedAt: message.createdAt, excerpt: message.content.slice(0, 480) }))
+      const samples = row.states.map((sample, index) => ({ firstReadAt: sample.firstAt, lastReadAt: sample.lastAt, count: sample.count,
+        display: sample.value, cited: sources.filter(source => source.sampleIndex === index).map(source => source.content) }))
+      return [{ note, grounds, observation: { app: row.app, title: row.title, kind: row.kind, endedBy: row.endedBy,
+        samples, reports, formedAt: formationTimes.get(note.id), observedFrom: row.states[0].firstAt, observedThrough } }]
+    })
     if (Buffer.byteLength(JSON.stringify(notes)) > 4_000_000) return { reason: 'index-incomplete' }
-    if (publishedRecall?.generation !== generation || publishedRecall.conversation !== conversation)
-      publishedRecall = { generation, conversation, version: randomUUID(), notes }
+    if (publishedRecall?.generation !== generation || publishedRecall.conversation !== conversation
+      || publishedRecall.observationGrant !== activeGrant)
+      publishedRecall = { generation, conversation, version: randomUUID(), notes, observationGrant: activeGrant, observationExpiry,
+        observationRefs: [...observationRefs.values()] }
     return { reason: 'ready', version: publishedRecall.version, notes }
   }
 
@@ -604,7 +900,8 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
       const linked = existing.relations.filter(relation => relation.status === 'active').flatMap(relation => [relation.from, relation.to])
       const lookup = sourceMessageLookup(readData())
       const vectorHits = await documentCandidates(focus.note)
-      const candidates = discoverCandidates(focus.note.content + ' ' + (focus.note.tags ?? []).join(' '), pool.heads, vectorHits, focus.note, pool.complete).candidates
+      const candidates = discoverCandidates(focus.note.content + ' ' + (focus.note.tags ?? []).join(' '),
+        pool.heads.filter(head => head.note.subject !== observationSubject), vectorHits, focus.note, pool.complete).candidates
         .map(item => item.head).slice(0,4).filter(head => head.note.basis === 'direct'
           && !linked.includes(head.note.id) && !planNoteRelation(focus, head, lookup)
           && head.grounds.evidence.every(ref => lookup(ref)?.role === 'user' && safeText(lookup(ref).content)))
@@ -640,7 +937,14 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
   }
 
   async function organize() {
-    if (!autonomous || closing || !consent() || privacy.pending()) return
+    if (!autonomous || closing || privacy.pending()) return
+    if (!consent()) {
+      if (now() - lastObservationMaintenance >= observationIntervalMs) {
+        lastObservationMaintenance = now()
+        expireObservations()
+      }
+      return
+    }
     await recover()
     const pool = await headIndex()
     if (!pool.complete) return
@@ -767,7 +1071,7 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
       && nearby.every((ref, i) => ref.messageIndex === first - nearby.length + i && ref.messageIndex >= 0)
       && new Set(history.map(ref => JSON.stringify([ref.sessionId, ref.messageIndex]))).size === history.length, 'invalid-history')
     const lookup = sourceMessageLookup(readData()), currentEvidence = evidenceFor(batch.evidence, batch.evidence.length, lookup)
-    const invalid = new Set(history.filter(ref => !lookup(ref) || !safeText(lookup(ref).content)).map(ref => ref.sessionId))
+    const invalid = new Set(history.filter(ref => isObservationRef(ref) || !lookup(ref) || !safeText(lookup(ref).content)).map(ref => ref.sessionId))
     const refs = [...batch.evidence, ...history.filter(ref => !invalid.has(ref.sessionId))]
     const reports = refs.map(lookup).filter(message => message?.role === 'user')
     const query = (reports.length ? reports : currentEvidence.map(e => e.message)).map(message => message.content).join('\n')
@@ -792,7 +1096,9 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
         const page = priority.length ? { notes: (await Promise.all(priority.map(id => store.getEmbeddingHead(id)))).filter(Boolean), nextCursor: state.embedding.cursor }
           : await store.listEmbeddingHeads(state.embedding.cursor)
         const selected = []
+        const allowObsEmbed = observationEmbeddingAuthorized(config)
         for (const head of page.notes) {
+          if (head.note.subject === observationSubject && !allowObsEmbed) continue
           const identity = embeddingIdentity(head.note, config), saved = await store.getEmbedding(head.note.id)
           if (!safeText(buildNoteEmbeddingText(head.note)) || saved && Object.keys(identity).every(key => saved[key] === identity[key])
             || state.embedding.failures.includes(identity.contentHash + ':' + identity.noteId + ':' + identity.noteVersion)) continue
@@ -870,17 +1176,35 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     organize: () => queue(organize),
     listRecallHeads: (afterId = '') => queue(async () => { await ready(); return store.listRecallHeads(afterId) }),
     recallCurrent,
+    acceptObservation,
+    recordInteractiveObservation,
+    resetObservation() { observationCollector.interrupt() },
+    observationAuthorizationChanged() {
+      observationCollector.interrupt()
+      embeddingGeneration++
+      embeddingAbort?.abort()
+      recallVersion = randomUUID()
+      publishedRecall = undefined
+      expireObservations()
+    },
     async recallCandidates(query, version) {
       check(typeof query === 'string' && safeText(query) && typeof version === 'string', 'invalid-candidate-query')
       const seed = await queue(async () => {
         if (!recallCurrent(version)) return
-        const config = embeddingConfig(), heads = publishedRecall.notes
-        return { config, heads, generation: embeddingGeneration }
+        const config = embeddingConfig()
+        const heads = observationActive()
+          ? publishedRecall.notes
+          : publishedRecall.notes.filter(head => head.note.subject !== observationSubject)
+        return { config, heads, generation: embeddingGeneration, allowObsEmbed: observationEmbeddingAuthorized(config) }
       })
       if (!seed) return { candidates: [], complete: false, vectorStatus: 'unavailable' }
       const { hits, vectorStatus } = await queryCandidates(query, seed, () => recallCurrent(version))
       if (!recallCurrent(version) || closing || seed.generation !== embeddingGeneration) return { candidates: [], complete: false, vectorStatus: 'unavailable' }
-      const fused = discoverCandidates(query, seed.heads, hits)
+      const filteredHits = seed.allowObsEmbed ? hits : hits.filter(hit => {
+        const head = seed.heads.find(h => h.note.id === hit.noteId)
+        return head && head.note.subject !== observationSubject
+      })
+      const fused = discoverCandidates(query, seed.heads, filteredHits)
       return { complete: fused.complete, vectorStatus, candidates: fused.candidates.map(item => ({ noteId: item.head.note.id,
         noteVersion: item.head.note.version, channels: item.channels, score: item.score })) }
     },
@@ -1008,7 +1332,7 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     close() { closing = true; embeddingAbort?.abort(); for (const controller of queryAborts) controller.abort(); clearTimeout(organizationTimer); return queue(() => store.close()) },
     delivered(sessionId, indices) {
       return queue(async () => {
-        check(consent() && id(sessionId) && Array.isArray(indices) && indices.length >= 1 && indices.length <= 2
+        check(consent() && id(sessionId) && !isObservationId(sessionId) && Array.isArray(indices) && indices.length >= 1 && indices.length <= 2
           && indices.every(i => Number.isSafeInteger(i) && i >= 0) && (indices.length === 1 || indices[0] < indices[1]), 'invalid-delivery')
         const data = readData()
         const sessions = readConversationSessions(data).filter(s => s.id === sessionId)
@@ -1063,8 +1387,50 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
         for (const batch of state.batches.filter(row => row.status === 'settling'))
           if (!await settleRecorded(batch)) return null
         if (state.batches.some(row => row.status === 'running')) return null
-        const batch = state.batches.find(eligible)
-        if (!batch) return allowSemantic ? nextSemantic() : null
+        const batch = state.batches.find(row => !observationBatch(row) && eligible(row))
+        if (!batch) {
+          if (!allowSemantic) return null
+          const obsRows = observationActive() ? observationRecords(readData()).filter(row =>
+            ['foreground-window', 'media-playback'].includes(row.kind) && canUseObservation(row)
+            && now() - row.states.at(-1).lastAt < observationDispatchWindowMs
+            && !state.batches.some(batch => batch.sessionId === row.id)) : []
+          const interactiveRow = obsRows.find(row => row.endedBy === 'interactive')
+          const allowObsNow = observationActive() && (
+            (interactiveRow && now() - (state.lastObservationAttempt ?? -Infinity) >= 2_000)
+            || now() - (state.lastObservationAttempt ?? -Infinity) >= observationIntervalMs
+          )
+          if (allowObsNow) {
+            const retryable = state.batches.find(row => observationBatch(row) && row.status === 'failed'
+              && row.attempts === 1 && row.failure?.code === 'cancelled' && !row.items?.length)
+            if (retryable) {
+              try {
+                const observed = resolveObservation(retryable)
+                if (now() - observed.states.at(-1).lastAt < observationDispatchWindowMs) {
+                  update(next => {
+                    const target = next.batches.find(row => row.id === retryable.id)
+                    beginAttempt(target)
+                    next.lastObservationAttempt = now()
+                  })
+                  observationDiagnostic?.('task', 'dispatched')
+                  return { id: retryable.id, attempt: retryable.attempts + 1, sessionId: retryable.sessionId, refs: retryable.evidence, kind: 'observation' }
+                }
+              } catch { /* Source expired or revoked; skip retry. */ }
+            }
+            const row = interactiveRow ?? obsRows[0]
+            if (row) {
+              const job = { id: randomUUID(), sessionId: row.id, evidence: [observationRef(row)], units: 1, attempts: 0, status: 'pending' }
+              update(next => {
+                beginAttempt(job)
+                next.lastObservationAttempt = now()
+                next.batches.push(job)
+              })
+              observationDiagnostic?.('task', 'queued')
+              observationDiagnostic?.('task', 'dispatched')
+              return { id: job.id, attempt: job.attempts, sessionId: job.sessionId, refs: job.evidence, kind: 'observation' }
+            }
+          }
+          return nextSemantic()
+        }
         const lookup = sourceMessageLookup(readData())
         if (!batch.evidence.every(ref => lookup(ref) && safeText(lookup(ref).content))) {
           editBatch(batch.id, row => { row.status = 'failed'; rememberFailure(row, formationFailure('source-changed', 'source')) })
@@ -1077,7 +1443,9 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
     async prepare(batchId, attempt, history) {
       const seed = await queue(async () => {
         if (semanticTask(batchId)) return undefined
-        const batch = current(batchId, attempt), input = formationEvidence(batch, history)
+        const batch = current(batchId, attempt)
+        if (observationBatch(batch)) return undefined
+        const input = formationEvidence(batch, history)
         const pool = await headIndex()
         return { ...input, heads: pool.heads, config: embeddingConfig(), generation: embeddingGeneration }
       })
@@ -1093,9 +1461,14 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
           return semanticContext(task)
         }
         const batch = current(batchId, attempt)
+        if (observationBatch(batch)) {
+          check(Array.isArray(history) && !history.length && !batch.prepared, 'invalid-history')
+          return prepareObservation(batch)
+        }
         const { refs, query, lookup } = formationEvidence(batch, history)
         const pool = await headIndex()
-        const heads = pool.heads.filter(({ note }) => safeText([note.content, note.subject, note.uncertainty, ...(note.tags ?? [])].join(' ')))
+        const heads = pool.heads.filter(({ note }) => note.subject !== observationSubject
+          && safeText([note.content, note.subject, note.uncertainty, ...(note.tags ?? [])].join(' ')))
         const hits = seed?.generation === embeddingGeneration && seed.query === query ? discovered.hits : []
         const ranked = discoverCandidates(query, heads.filter(head => head.grounds.evidence.every(ref => {
           const message = lookup(ref)
@@ -1147,9 +1520,21 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
         check(typeof raw === 'string' && raw.length <= limits.outputChars, 'output-limit')
         const { context, dependencies } = await reconstruct(batch)
         let parsed = parseNoteBatch(raw, context)
+        const observed = context.mode === 'observation'
+        const parsedCount = parsed.length
+        if (observed) {
+          const lookup = sourceMessageLookup(readData())
+          const row = lookup(context.observation.ref)?.observation
+          parsed = parsed.filter(item => !item.proposal || !context.observation.candidates.some(candidate =>
+            sameRecognition({ ...candidate.note, uncertainty: item.proposal.draft.meaning.uncertainty }, item.proposal.draft.meaning)
+            && candidate.grounds.some(ground => {
+              const prior = lookup(ground.ref)?.observation
+              return prior?.scope === row.scope && Math.abs(prior.states.at(-1).lastAt - row.states[0].firstAt) < 5 * 60_000
+            })))
+        }
         const wire = parsed.map(item => item.wire)
         let proposals = parsed.map(item => item.proposal)
-        if (autonomous) {
+        if (autonomous && context.mode !== 'observation') {
           for (const [index, proposal] of proposals.entries()) if (proposal?.action === 'ADD') {
             const duplicate = context.notes.findIndex(note => sameRecognition(note, proposal.draft.meaning))
             if (duplicate >= 0) { wire[index].action = 'NOOP'; wire[index].target = 'N' + (duplicate + 1); delete wire[index].semantic }
@@ -1161,20 +1546,26 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
           if (!proposal) return { action: 'INVALID', status: 'rejected', reason: parsed[index].error }
           if (!proposal.draft) return { action: proposal.action, status: 'undecided' }
           const item = { action: proposal.action, status: 'proposed', wire: wire[index], operationId: randomUUID(),
+            ...(context.mode === 'observation' && { formedAt: now() }),
             ...(['ADD', 'SUPERSEDE'].includes(proposal.action) ? { noteId: randomUUID() } : {}) }
           const { contextEvidence, ...base } = commandFor(proposal, item, dependencies)
           check(validNoteV2Operation(base), 'invalid-proposal')
           if (contextEvidence.length > MAX_CONTEXT_EVIDENCE) return { ...item, status: 'review', reason: 'context-limit' }
           const command = { ...base, contextEvidence }
           check(validRuntimeOperation(command), 'invalid-proposal')
-          return { ...item, fingerprint: operationFingerprint(command), relationCommands: proposedRelations(proposal, item, context) }
+          const relationCommands = context.mode === 'observation' ? observationRelations(proposal, item) : proposedRelations(proposal, item, context)
+          return { ...item, fingerprint: operationFingerprint(command), relationCommands }
         })
-        check(consent(), 'stale-formation-attempt')
+        current(batchId, attempt)
         editBatch(batchId, row => {
           row.status = items.length ? 'settling' : 'completed'; row.items = items
           const entry = row.history?.find(entry => entry.attempt === attempt)
           if (entry) Object.assign(entry, { outcome: items.length ? 'submitted' : 'completed', endedAt: now() })
         })
+        if (observed) {
+          if (!items.length) observationDiagnostic?.('result', parsedCount ? 'deduplicated' : 'empty')
+          for (const item of items) observationDiagnostic?.('result', item.reason ?? 'proposed')
+        }
       })
     },
     fail(batchId, attempt, reason) {
@@ -1190,14 +1581,21 @@ function createNoteFormationService({ profile, resources, readData: readRawData,
           return
         }
         const batch = state.batches.find(row => row.id === batchId)
-        if (batch?.status === 'running' && batch.attempts === attempt) editBatch(batchId, row => {
+        /** @type {ReturnType<typeof formationFailure> | undefined} */
+        let observedFailure
+        if (batch?.status === 'running' && batch.attempts === attempt) {
           const failure = typeof reason === 'string' ? formationFailure(reason)
             : formationFailure(reason?.code, reason?.phase)
-          rememberFailure(row, failure)
-          const retry = automaticFormationRetry(failure) && !row.autoRetries
-          row.status = 'failed'
-          if (retry) { row.autoRetries = 1; row.retryAt = now() + 15_000 }
-        })
+          if (observationBatch(batch)) observedFailure = failure
+          editBatch(batchId, row => {
+            rememberFailure(row, failure)
+            const retry = !observationBatch(row) && automaticFormationRetry(failure) && !row.autoRetries
+            row.status = 'failed'
+            if (retry) { row.autoRetries = 1; row.retryAt = now() + 15_000 }
+          })
+        }
+        if (observedFailure) observationDiagnostic?.(observedFailure.code === 'cancelled' ? 'task'
+          : observedFailure.phase === 'provider' ? 'provider' : 'result', observedFailure.code)
       })
     },
   }

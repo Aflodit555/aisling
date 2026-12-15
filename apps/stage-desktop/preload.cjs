@@ -7,6 +7,10 @@ const noteV2 = process.argv.includes('--aisling-note-v2')
 // Electron owns a single stable data file in userData.
 contextBridge.exposeInMainWorld('aislingDesktop', {
   ...(noteV2 ? {
+    observationMemory: {
+      status: () => ipcRenderer.invoke('aisling:observation-memory:status'),
+      set: (enabled, recipient) => ipcRenderer.invoke('aisling:observation-memory:set', enabled, recipient),
+    },
     obsidianMirror: {
       configure: () => ipcRenderer.invoke('aisling:obsidian:configure'),
       status: () => ipcRenderer.invoke('aisling:obsidian:status'),
@@ -30,9 +34,17 @@ contextBridge.exposeInMainWorld('aislingDesktop', {
       prepare: (id, attempt, history) => ipcRenderer.invoke('aisling:note-formation:prepare', id, attempt, history),
       submit: (id, attempt, raw) => ipcRenderer.invoke('aisling:note-formation:submit', id, attempt, raw),
       fail: (id, attempt, reason) => ipcRenderer.invoke('aisling:note-formation:fail', id, attempt, reason),
+      recordInteractiveObservation: observation => ipcRenderer.invoke('aisling:note-formation:recordInteractiveObservation', observation),
     },
   } : {}),
   getMode: () => ipcRenderer.invoke('aisling:mode:get'),
+  workspaceFiles: {
+    status: () => ipcRenderer.invoke('aisling:workspace:status'),
+    setRoot: dir => ipcRenderer.invoke('aisling:workspace:set-root', dir),
+    chooseRoot: () => ipcRenderer.invoke('aisling:workspace:choose-root'),
+    list: subpath => ipcRenderer.invoke('aisling:workspace:list', subpath),
+    read: (filePath, startLine, maxLines) => ipcRenderer.invoke('aisling:workspace:read', filePath, startLine, maxLines),
+  },
   setLanguage: language => ipcRenderer.send('aisling:language:set', language),
   openDesktopMenu: () => ipcRenderer.send('aisling:desktop-menu'),
   resizeDesktop: (width, height) => ipcRenderer.send('aisling:desktop-size', width, height),

@@ -32,6 +32,7 @@ export function buildChatProvider(config: ConsciousnessConfig): ChatProvider | u
       model: config.model,
       temperature: config.temperature,
       supportsImages: supportsChatImages(config),
+      includeStreamUsage: supportsStreamUsage(config),
     })
   }
 
@@ -54,6 +55,19 @@ export function supportsChatImages(config: ConsciousnessConfig): boolean {
   return knownChatImages(config)
 }
 
+function supportsStreamUsage(config: Pick<ConsciousnessConfig, 'providerType' | 'baseUrl'>): boolean {
+  try {
+    if (config.providerType !== 'openai-compatible') return false
+    const url = new URL(config.baseUrl.trim())
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash) return false
+    const route = url.pathname.replace(/\/+$/, '')
+    return (url.hostname === 'api.openai.com' && route === '/v1')
+      || (url.hostname === 'api.ppio.com' && ['/openai', '/openai/v1'].includes(route))
+      || ((url.hostname === 'dashscope.aliyuncs.com' || /^[\w-]+\.cn-beijing\.maas\.aliyuncs\.com$/.test(url.hostname))
+        && route === '/compatible-mode/v1')
+  } catch { return false }
+}
+
 function knownChatImages(config: ConsciousnessConfig): boolean {
   try {
     const url = new URL(config.baseUrl)
@@ -70,7 +84,7 @@ function knownChatImages(config: ConsciousnessConfig): boolean {
 export function userTextEnableThinking(config: Pick<ConsciousnessConfig, 'providerType' | 'baseUrl' | 'model'>): false | undefined {
   try {
     const url = new URL(config.baseUrl)
-    if (config.providerType === 'openai-compatible' && config.model === 'qwen3.7-flash' && url.protocol === 'https:'
+    if (config.providerType === 'openai-compatible' && ['qwen3.7-flash', 'qwen3.8-flash'].includes(config.model) && url.protocol === 'https:'
       && /^[\w-]+\.cn-beijing\.maas\.aliyuncs\.com$/.test(url.hostname)
       && url.pathname.replace(/\/+$/, '') === '/compatible-mode/v1' && !url.username && !url.password && !url.search && !url.hash)
       return false

@@ -41,6 +41,7 @@ export function createAislingRuntime(deps: {
   getDesktopMemorySignal?: import('@aisling/core').CharacterRuntimeOptions['getDesktopMemorySignal']
   answerActivityObservation?: import('@aisling/core').CharacterRuntimeOptions['answerActivityObservation']
   isEnvironmentQuestion?: import('@aisling/core').CharacterRuntimeOptions['isEnvironmentQuestion']
+  requiresFreshTool?: import('@aisling/core').CharacterRuntimeOptions['requiresFreshTool']
   onSituationFetch?: () => void
   getRecallEvidence?: import('@aisling/core').CharacterRuntimeOptions['getRecallEvidence']
   getNoteContext?: import('@aisling/core').CharacterRuntimeOptions['getNoteContext']
@@ -58,6 +59,7 @@ export function createAislingRuntime(deps: {
     onSituationFetch: deps.onSituationFetch,
     answerActivityObservation: deps.answerActivityObservation,
     isEnvironmentQuestion: deps.isEnvironmentQuestion,
+    requiresFreshTool: deps.requiresFreshTool,
     getRecallEvidence: deps.getRecallEvidence,
     getNoteContext: deps.getNoteContext,
     getUserTextEnableThinking: deps.getUserTextEnableThinking,

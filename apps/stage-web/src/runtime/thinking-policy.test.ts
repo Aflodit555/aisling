@@ -10,10 +10,10 @@ import speakers from '../../../stage-desktop/memory-subjects.json'
 const config = { ...createDefaultPlatformConfig().consciousness, apiKey: 'MOCK_ONLY', model: 'qwen3.7-flash', temperature: 1.2,
   baseUrl: 'https://test-workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1' }
 
-it('uses the verified bounded-output policy for autonomous Qwen 3.8 on MaaS', () => {
+it('uses the verified non-thinking policy for Qwen 3.8 on MaaS', () => {
   const route = { ...config, model: 'qwen3.8-flash' }
   expect(autonomousEnableThinking(route)).toBe(false)
-  expect(userTextEnableThinking(route)).toBeUndefined()
+  expect(userTextEnableThinking(route)).toBe(false)
   expect(autonomousEnableThinking({ ...route, baseUrl: 'https://custom.invalid/v1' })).toBeUndefined()
 })
 
@@ -125,7 +125,7 @@ it('limits Formation non-thinking to the verified Qwen3.8 Flash workspace route'
     { ...formationConfig, baseUrl: `${config.baseUrl}?enable_thinking=false` },
     { ...formationConfig, baseUrl: `${config.baseUrl}#fragment` },
   ]) expect(formationEnableThinking(other)).toBeUndefined()
-  expect(userTextEnableThinking(formationConfig)).toBeUndefined()
+  expect(userTextEnableThinking(formationConfig)).toBe(false)
 })
 
 it('sends Formation-only false on the real provider wire and submits validated current Note proposals', async () => {
@@ -155,7 +155,9 @@ it('sends Formation-only false on the real provider wire and submits validated c
    const runtime=createAislingRuntime({getChatProvider:()=>provider,getTools:()=>[],getUserTextEnableThinking:()=>userTextEnableThinking(formationConfig)})
    expect((await runtime.ingest(createUserTextStimulus({source:'test',text:'普通聊天'}))).status).toBe('completed')
    expect(bodies[1]).toMatchObject({model,temperature:1.2,stream:true})
-   expect(bodies[1]).not.toHaveProperty('enable_thinking');expect(bodies[1]).not.toHaveProperty('max_completion_tokens')
+   if(model==='qwen3.8-flash')expect(bodies[1]!.enable_thinking).toBe(false)
+   else expect(bodies[1]).not.toHaveProperty('enable_thinking')
+   expect(bodies[1]).not.toHaveProperty('max_completion_tokens')
    expect(formationConfig).toEqual({...config,model})
   }finally{runner.setProvider(undefined)}
  }

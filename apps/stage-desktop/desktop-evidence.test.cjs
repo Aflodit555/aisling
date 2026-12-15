@@ -245,3 +245,63 @@ test('native bridge returns exact JPEG bytes for explicit requests and preserves
     assert.equal((await windows.observe(false, false)).frame, undefined)
   } finally { windows.setEnabled(false) }
 })
+
+test('recovers fallback UIA text during foreground registration when Kernel returns empty text', async () => {
+  let now = 1000
+  const calls = []
+  let latest = {
+    sequence: 1, capturedAt: 1000, targetHwnd: '42', textFingerprint: observationTextFingerprint(''),
+    idleSeconds: 0, focus: { app: 'Notepad', title: 'Draft.txt', text: '' }, media: [], mic: [],
+  }
+  const windows = {
+    setEnabled() {},
+    async identify(hwnd, _stamp, _bg, includeText) {
+      calls.push({ hwnd, includeText })
+      return {
+        foreground: true, title: latest.focus.title, sourceStamp: 'stamp-42', geometry: '96:800:600',
+        text: includeText ? 'Recovered document body from TextPattern' : '',
+      }
+    },
+  }
+  const evidence = createDesktopEvidence({
+    windows, observer: { status: () => ({ enabled: true, context: latest }) },
+    config: () => ({ desktopAwareness: { enabled: true } }), now: () => now,
+  })
+  evidence.permissions(true)
+  const recovered = await evidence.register(latest)
+  assert.equal(calls[0].includeText, true)
+  assert.equal(recovered.focus.text, 'Recovered document body from TextPattern')
+  assert.equal(recovered.textFingerprint, observationTextFingerprint('Recovered document body from TextPattern'))
+
+  latest = { ...latest, sequence: 2, capturedAt: 1100, focus: { app: 'Notepad', title: 'Draft.txt', text: 'Kernel text present' },
+    textFingerprint: observationTextFingerprint('Kernel text present') }
+  now = 1100
+  const kept = await evidence.register(latest)
+  assert.equal(calls[1].includeText, false)
+  assert.equal(kept.focus.text, 'Kernel text present')
+
+  // Negative cache: a genuinely textless window suppresses 1Hz UIA fallback scans for 15s unless its title changes.
+  let fallbackReply = ''
+  windows.identify = async (hwnd, _stamp, _bg, includeText) => {
+    calls.push({ hwnd, includeText })
+    return { foreground: true, title: latest.focus.title, sourceStamp: 'stamp-99', geometry: '96:1280:720', text: includeText ? fallbackReply : '' }
+  }
+  now = 2000
+  latest = { ...latest, sequence: 3, capturedAt: 2000, targetHwnd: '99', focus: { app: 'CanvasApp', title: 'Scene A', text: '' },
+    textFingerprint: observationTextFingerprint('') }
+  await evidence.register(latest)
+  assert.equal(calls.at(-1).includeText, true)
+
+  now = 3000
+  latest = { ...latest, sequence: 4, capturedAt: 3000 }
+  await evidence.register(latest)
+  assert.equal(calls.at(-1).includeText, false)
+
+  // Title change immediately bypasses cooldown.
+  now = 4000
+  fallbackReply = 'Scene B Inspector'
+  latest = { ...latest, sequence: 5, capturedAt: 4000, focus: { app: 'CanvasApp', title: 'Scene B', text: '' } }
+  const sceneB = await evidence.register(latest)
+  assert.equal(calls.at(-1).includeText, true)
+  assert.equal(sceneB.focus.text, 'Scene B Inspector')
+})

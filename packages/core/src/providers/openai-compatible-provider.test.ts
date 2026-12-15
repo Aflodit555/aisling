@@ -339,4 +339,18 @@ describe('openai-compatible provider', () => {
     })
   })
 
+  it('sends stream_options when includeStreamUsage is enabled and parses streamed usage', async () => {
+    const events = [
+      { choices: [{ delta: { content: 'hi' } }] },
+      { choices: [], usage: { prompt_tokens: 42, completion_tokens: 9 } },
+    ].map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n'
+    const { captured, fetchImpl } = await captureFetch(() => new Response(events, { headers: { 'Content-Type': 'text/event-stream' } }))
+    const provider = createOpenAICompatibleProvider({ baseUrl: 'https://x/v1', apiKey: 'k', model: 'm', includeStreamUsage: true, fetchImpl })
+    await expect(provider.stream!({ messages: [{ role: 'user', content: 'hello' }] }, () => {})).resolves.toEqual({
+      text: 'hi',
+      usage: { inputTokens: 42, outputTokens: 9 },
+    })
+    expect(JSON.parse(captured.init?.body as string).stream_options).toEqual({ include_usage: true })
+  })
+
 })

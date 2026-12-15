@@ -1,7 +1,8 @@
 import type { EvidenceRef, NoteMeaningV2, NoteV2, NoteV2Operation } from './memory-database/store'
 
 export interface NoteFormationContext {
-  mode?: 'organization'
+  mode?: 'organization' | 'observation'
+  observation?: import('./observation-contract.mjs').ObservationFormationSource
   noteGrounds?: Record<string, EvidenceRef[]>
   candidatesComplete?: boolean
   evidence: Array<{ ref: EvidenceRef; message: { role: string; content: string; createdAt?: number; autonomousContext?: unknown }; scope: 'current' | 'history' }>
@@ -14,6 +15,7 @@ export interface NoteDraft {
   citations: Array<{ ref: EvidenceRef; quote: string }>
 }
 export interface OperationProposal {
+  navigation?: { note: NoteV2; anchor: string; evidence: EvidenceRef[] }
   semantic?: import('./note-semantic-contract.mjs').SemanticJudgment
   action: NoteV2Operation['action'] | 'UNDECIDED'
   reason: string

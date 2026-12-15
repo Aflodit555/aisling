@@ -1,7 +1,8 @@
 import type { ConversationMessage } from '@aisling/core'
 import type { EvidenceRef } from '../../../stage-desktop/memory-database/store'
 import type { ConversationSession } from '../conversation/conversation-store'
-import { retrieveRecall, safeText } from './memory-recall'
+import { retrieveRecall } from './memory-recall'
+import { eligibleConversationEvidence } from '../../../stage-desktop/memory-text.mjs'
 
 export interface FormationEvidence {
   ref: EvidenceRef
@@ -28,8 +29,7 @@ export async function withRelatedHistory(sessionId: string, current: FormationEv
       const start = Math.max(0, first - Math.min(4, 12 - selected.length))
       const messages = matching[0]!.messages.slice(start, first)
       // Keep the nearby window together; never skip a correction, unsafe text or a tool result inside it.
-      if (messages.length && messages.every(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string'
-        && safeText(m.content) && !m.environmentRequested && !m.noteDerived && !m.activityDerived && !m.visualDerived && !m.observationMemoryDerived && !m.toolCalls?.length && !m.toolCallId)) {
+      if (messages.length && messages.every(eligibleConversationEvidence)) {
         const extra = await Promise.all(messages.map(async (message, i) => ({
           ref: await sourceRef(sessionId, start + i, message), message, scope: 'related-history' as const,
         })))
@@ -53,8 +53,7 @@ export async function withRelatedHistory(sessionId: string, current: FormationEv
       const matching = sessions.filter(s => s.id === id)
       if (!matching.length || noteContext && matching.length !== 1) continue
       const session = matching[0]!
-      if (noteContext && session.messages.some(m => !['user', 'assistant'].includes(m.role) || typeof m.content !== 'string'
-        || !safeText(m.content) || m.noteDerived || m.activityDerived || m.visualDerived || m.observationMemoryDerived || m.toolCalls?.length || m.toolCallId)) continue
+      if (noteContext && session.messages.some(m => !eligibleConversationEvidence(m))) continue
       if (!group.some(r => { const message = session.messages[r.messageIndex]!; return message.role === 'user' && (noteContext || experience(message.content)) })) continue
       const extra = await Promise.all(group.map(async r => {
         const message = session.messages[r.messageIndex]!

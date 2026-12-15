@@ -67,6 +67,11 @@ function validateOperation(value, noteV2, runtime = false) {
     if (!meaning(value.meaning, noteV2)) return false
     if (!noteV2) return true
     const positions = new Set(sources.evidence.map(ref => JSON.stringify([ref.sessionId, ref.messageIndex])))
+    // Several cited lines from one bound display record are still one source.
+    if (value.meaning.subject === 'desktop-display' && value.meaning.basis === 'inferred' && value.meaning.kind !== 'pattern')
+      return sources.evidence.length >= 1 && sources.evidence.length <= 5 && positions.size === sources.evidence.length
+        && /^desktop-observation-[0-9a-f-]{36}$/u.test(sources.evidence[0].sessionId)
+        && sources.evidence.every(ref => ref.sessionId === sources.evidence[0].sessionId && ref.digest === sources.evidence[0].digest)
     return positions.size >= (needsMultipleSources(value.meaning) ? 2 : 1)
   }
   if (value.action === 'ADD') return record(value, [...common, 'meaning']) && validMeaning()

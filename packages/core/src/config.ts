@@ -74,6 +74,9 @@ export interface PlatformConfig {
   webSearch: WebSearchConfig
   /** Memory controls recall; Note formation requires a separate opt-in. */
   memory: { enabled: boolean; formationEnabled?: boolean; noteRecallEnabled?: boolean;
+    observation?: { id: string; recipient: string } & (
+      { version?: undefined; app: string; title: string; field: string }
+      | { version: 2; legacy?: { app: string; title: string; field: string } });
     obsidianMirror?: { enabled: boolean; vault: string };
     embedding?: { endpoint?: string; model?: string; credentialSource?: 'reuse' | 'dedicated'; apiKey?: string } }
 }

@@ -60,10 +60,11 @@ export interface NoteRelationReceipt extends Omit<NoteV2Receipt, 'action'> {
 }
 
 export interface NoteV2Authority {
-  /** Fresh ConversationStore snapshot in the Desktop file format. */
+  /** Fresh conversation and observation sources in the Desktop file format. */
   readData(): Record<string, unknown>
   /** Caller-owned identity decision. Model output must not supply this decision. */
   isSubjectConfirmed(subject: string): boolean
+  canUseObservation?(source: unknown): boolean
 }
 
 export interface NoteV2Store extends Pick<MemoryDatabaseStore, 'open' | 'close' | 'status' | 'erasedNoteIds'> {

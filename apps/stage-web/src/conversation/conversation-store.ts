@@ -71,7 +71,8 @@ function normalizeMessages(messages: unknown[]): ConversationMessage[] {
       ...(message.role === 'assistant' && (message as ConversationMessage).noteDerived === true ? { noteDerived: true as const } : {}),
       ...(message.role === 'assistant' && (message as ConversationMessage).activityDerived === true ? { activityDerived: true as const } : {}),
       ...(message.role === 'assistant' && (message as ConversationMessage).visualDerived === true ? { visualDerived: true as const } : {}),
-      ...(message.role === 'assistant' && (message as ConversationMessage).observationMemoryDerived === true ? { observationMemoryDerived: true as const } : {}) }
+      ...(message.role === 'assistant' && (message as ConversationMessage).observationMemoryDerived === true ? { observationMemoryDerived: true as const } : {}),
+      ...(message.role === 'assistant' && (message as ConversationMessage).toolDerived === true ? { toolDerived: true as const } : {}) }
   })
 }
 

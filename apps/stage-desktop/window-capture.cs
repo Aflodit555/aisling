@@ -26,6 +26,8 @@ public static class AislingWindowCapture {
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int bytes);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    delegate bool EnumWindowsProc(IntPtr window, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr param);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
     [StructLayout(LayoutKind.Sequential)] struct Message { public IntPtr Window; public uint Kind; public UIntPtr WParam; public IntPtr LParam; public uint Time; public int X, Y; public uint Private; }
     delegate void WindowEvent(IntPtr hook, uint kind, IntPtr window, int objectId, int childId, uint threadId, uint time);
@@ -167,20 +169,54 @@ public static class AislingWindowCapture {
             || t == ControlType.ListItem || t == ControlType.DataItem || t == ControlType.TreeItem;
     }
 
+    static string ControlText(AutomationElement node, AutomationElement.AutomationElementInformation data, int limit) {
+        if (limit <= 0 || data.IsPassword || data.IsOffscreen) return null;
+        if (data.ControlType == ControlType.Document || data.ControlType == ControlType.Edit) {
+            try {
+                object pattern;
+                if (node.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) {
+                    var range = ((TextPattern)pattern).DocumentRange;
+                    if (range != null) {
+                        var text = range.GetText(limit);
+                        if (!String.IsNullOrWhiteSpace(text)) return text;
+                    }
+                }
+            } catch (Exception) { /* Control may disappear or decline TextPattern. */ }
+            try {
+                object pattern;
+                if (node.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) {
+                    var value = ((ValuePattern)pattern).Current.Value;
+                    if (!String.IsNullOrWhiteSpace(value)) return value.Length > limit ? value.Substring(0, limit) : value;
+                }
+            } catch (Exception) { /* Control may disappear or decline ValuePattern. */ }
+        }
+        return null;
+    }
+
     static void ReadText(AutomationElement node, StringBuilder names, string ancestor, ref string last, int depth,
-        bool page = false, bool inDocument = false) {
-        if (names.Length >= 2000 || depth > 128) return;
+        Stopwatch clock, bool page = false, bool inDocument = false) {
+        if (names.Length >= 2000 || depth > 128 || clock.ElapsedMilliseconds >= 400) return;
         var data = node.Cached;
         if (page && data.ControlType == ControlType.Document && data.IsOffscreen) return;
         var line = data.Name;
-        if ((!page || inDocument) && Content(data.ControlType) && !data.IsOffscreen && !data.IsPassword && !String.IsNullOrEmpty(line)
-            && !ancestor.Contains(line) && last != line) {
-            names.Append(line, 0, Math.Min(line.Length, 2000 - names.Length));
-            names.Append('\n');
-            last = ancestor = line;
+        bool inScope = !page || inDocument;
+        if (inScope && Content(data.ControlType) && !data.IsOffscreen && !data.IsPassword) {
+            var body = ControlText(node, data, 2000 - names.Length);
+            if (!String.IsNullOrWhiteSpace(body)) {
+                var clean = body.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+                if (!String.IsNullOrEmpty(clean) && !ancestor.Contains(clean) && last != clean) {
+                    names.Append(clean, 0, Math.Min(clean.Length, 2000 - names.Length));
+                    names.Append('\n');
+                    last = ancestor = clean;
+                }
+            } else if (!String.IsNullOrEmpty(line) && !ancestor.Contains(line) && last != line) {
+                names.Append(line, 0, Math.Min(line.Length, 2000 - names.Length));
+                names.Append('\n');
+                last = ancestor = line;
+            }
         }
         foreach (AutomationElement child in node.CachedChildren)
-            ReadText(child, names, ancestor, ref last, depth + 1, page, inDocument || data.ControlType == ControlType.Document);
+            ReadText(child, names, ancestor, ref last, depth + 1, clock, page, inDocument || data.ControlType == ControlType.Document);
     }
 
     static string Text(IntPtr window, bool page = false) {
@@ -194,7 +230,36 @@ public static class AislingWindowCapture {
         if (root == null) return null;
         var names = new StringBuilder();
         string last = null;
-        ReadText(root.GetUpdatedCache(cache), names, "", ref last, 0, page);
+        ReadText(root.GetUpdatedCache(cache), names, "", ref last, 0, clock, page);
+        if (names.Length == 0 && !page && clock.ElapsedMilliseconds < 350) {
+            int visited = 0;
+            EnumChildWindows(window, (child, _) => {
+                if (names.Length >= 2000 || ++visited > 16 || clock.ElapsedMilliseconds >= 400) return false;
+                if (!IsWindowVisible(child)) return true;
+                try {
+                    var el = AutomationElement.FromHandle(child);
+                    if (el == null) return true;
+                    var childCache = new CacheRequest { TreeScope = TreeScope.Element, TreeFilter = Automation.RawViewCondition };
+                    childCache.Add(AutomationElement.NameProperty);
+                    childCache.Add(AutomationElement.ControlTypeProperty);
+                    childCache.Add(AutomationElement.IsOffscreenProperty);
+                    childCache.Add(AutomationElement.IsPasswordProperty);
+                    var cached = el.GetUpdatedCache(childCache);
+                    var data = cached.Cached;
+                    if (!Content(data.ControlType) || data.IsOffscreen || data.IsPassword) return true;
+                    var body = ControlText(cached, data, 2000 - names.Length) ?? data.Name;
+                    if (!String.IsNullOrWhiteSpace(body)) {
+                        var clean = body.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+                        if (!String.IsNullOrEmpty(clean) && last != clean) {
+                            names.Append(clean, 0, Math.Min(clean.Length, 2000 - names.Length));
+                            names.Append('\n');
+                            last = clean;
+                        }
+                    }
+                } catch (Exception) { /* Child control may disappear or decline UIA. */ }
+                return true;
+            }, IntPtr.Zero);
+        }
         if (clock.ElapsedMilliseconds >= 500 || names.Length == 0) return null;
         return names.ToString(0, Math.Min(2000, names.Length));
     }
@@ -224,12 +289,17 @@ public static class AislingWindowCapture {
                 long age = Now() - handoffAt;
                 if (front != lastFocus || handoffAt == 0 || lastExternalIdentity == null)
                     return UserFailure(sequence, "handoff-missing");
-                if (age < 0 || age > 60000) {
+                if (age < 0 || age > 300000) {
                     ClearHandoff();
                     return UserFailure(sequence, "handoff-expired");
                 }
                 window = lastExternal;
                 expected = lastExternalIdentity;
+            }
+            else if (kind == FocusKind.External && front != IntPtr.Zero && front != lastFocus) {
+                // Sync live foreground when WinEvent hasn't observed a pre-existing foreground window yet.
+                TrackFocus(front, 0);
+                version = focusVersion;
             }
             else if (front != IntPtr.Zero && front != lastFocus) return UserFailure(sequence, "window-changed");
         }
@@ -245,7 +315,7 @@ public static class AislingWindowCapture {
             Rect bounds;
             if (front != GetForegroundWindow() || !Eligible(window, ownPid, out after, out bounds, false)
                 || pid != after || identity != Identity(window, after) || !rect.Equals(bounds)
-                || dpi != GetDpiForWindow(window) || title != Title(window)) return false;
+                || dpi != GetDpiForWindow(window)) return false;
             lock (generationLock) {
                 return focusVersion == version && (expected == null || (lastFocus == front && lastExternalIdentity == expected));
             }
@@ -304,7 +374,7 @@ public static class AislingWindowCapture {
             var frame = ReadWindow(sequence, handle, pid, rect.Right - rect.Left, rect.Bottom - rect.Top, title, current);
             return frame == null ? null : frame.Substring(0, frame.Length - 1) + origin;
         }
-        string text = operation == "uia" ? Text(window) : "";
+        string text = operation == "uia" ? Text(window) : operation == "identity-text" ? (Text(window) ?? "") : "";
         if (text == null || !current()) return null;
         return String.Format(CultureInfo.InvariantCulture,
             "{{\"sequence\":{0},\"targetHwnd\":\"{1}\",\"ownerPid\":{2},\"capturedAt\":{3},\"title\":\"{4}\",\"text\":\"{5}\",\"foreground\":{6}{7}",
@@ -445,7 +515,7 @@ public static class AislingWindowCapture {
                     && Int64.TryParse(fields[4], out requestedAt) && requestedAt > 0)
                     frame = ObserveUserWindow(sequence, ownPid, fields[2] == "page", fields[3] == "image", requestedAt);
                 else if (fields.Length == 2) frame = Capture(sequence, handle, ownPid);
-                else if (fields.Length == 5 && (fields[2] == "capture" || fields[2] == "uia" || fields[2] == "identity"))
+                else if (fields.Length == 5 && (fields[2] == "capture" || fields[2] == "uia" || fields[2] == "identity" || fields[2] == "identity-text"))
                     frame = Observe(sequence, handle, ownPid, fields[2], fields[3] == "background", fields[4]);
             } catch (Exception) {
                 if (handle == 0) frame = UserFailure(sequence, "window-sampling-failed");

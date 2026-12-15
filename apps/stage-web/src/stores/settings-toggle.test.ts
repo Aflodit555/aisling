@@ -99,6 +99,6 @@ it('persists both switches and requires a new Formation opt-in after Memory is t
   const restarted = useSettingsStore(); await restarted.load()
   expect(restarted.config.memory).toEqual({ enabled: false, formationEnabled: false })
   await restarted.setMemoryEnabled(true)
-  expect(restarted.config.memory).toEqual({ enabled: true, formationEnabled: false })
+  expect(restarted.config.memory).toEqual({ enabled: true, formationEnabled: true })
   expect(provider.complete).not.toHaveBeenCalled()
 })

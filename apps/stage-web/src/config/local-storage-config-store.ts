@@ -6,6 +6,7 @@ import {
 } from '@aisling/core'
 
 import policy from '../../../stage-desktop/desktop-awareness-policy.json'
+import { observationGrant } from '../../../stage-desktop/observation-contract.mjs'
 import { desktopChatRecipient } from '../runtime/provider-factory'
 import type { PersistentStorage } from '../storage/desktop-storage'
 
@@ -64,6 +65,7 @@ export function createLocalStorageConfigStore(storage: PersistentStorage = windo
             enabled: parsed.webSearch?.enabled ?? parsed.webSearch?.providerType !== 'none',
           }
           const memoryEnabled = parsed.memory?.enabled === undefined ? defaults.memory.enabled : parsed.memory.enabled === true
+          const observation = observationGrant(parsed.memory?.observation, desktopChatRecipient(consciousness))
           const config = {
             consciousness,
             desktopAwareness,
@@ -71,6 +73,7 @@ export function createLocalStorageConfigStore(storage: PersistentStorage = windo
             vision: { ...defaults.vision, ...parsed.vision, enabled: parsed.vision?.enabled ?? (parsed.vision?.providerType !== undefined && parsed.vision.providerType !== 'none') },
             webSearch,
             memory: { enabled: memoryEnabled, formationEnabled: memoryEnabled && parsed.memory?.formationEnabled === true,
+              ...(observation && { observation }),
               ...(parsed.memory?.obsidianMirror && { obsidianMirror: {
                 enabled: parsed.memory.obsidianMirror.enabled === true,
                 vault: typeof parsed.memory.obsidianMirror.vault === 'string' ? parsed.memory.obsidianMirror.vault : '',

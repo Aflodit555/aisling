@@ -8,6 +8,7 @@ const WINDOWS_ICON_PATH = path.join(__dirname, 'assets', 'desktop-mode.ico')
 const { createDesktopObserver } = require('./desktop-activity.cjs')
 const { createDesktopVisual } = require('./desktop-visual.cjs')
 const { createDesktopEvidence } = require('./desktop-evidence.cjs')
+const { observationGrant } = require('./observation-contract.mjs')
 const desktopPolicy = require('./desktop-awareness-policy.json')
 const { createTypeSafeJudge, normalizeConversation } = require('./desktop-judge.cjs')
 const {
@@ -16,7 +17,7 @@ const {
   registerStageScheme,
   registerStageProtocol,
 } = require('./desktop-protocol.cjs')
-const { registerStorageIpc, readStoredConfig, readStoredLanguage, readDesktopData,
+const { registerStorageIpc, readStoredConfig, updateStoredConfig, readStoredLanguage, readDesktopData,
   writeDesktopData,configureMemoryLifecycle } = require('./desktop-store.cjs')
 
 // Must run before app.whenReady(): this makes `aisling://` a standard, secure
@@ -74,6 +75,29 @@ const awarenessFlags = ['enabled', 'visualEnabled', 'backgroundEnabled', 'attent
 const environmentEvents = new Set(['environment-request', 'environment-sample', 'environment-evidence', 'environment-wire', 'environment-result'])
 const environmentStatuses = new Set(['unmatched', 'waiting-focus', 'frame-unavailable', 'unsupported-image-route',
   'fetch-start', 'headers-received', 'failed', 'generation-failed', 'empty', 'not-delivered', 'unavailable-replied'])
+const observationPhases = new Set(['authorization', 'entry', 'source-binding', 'text', 'aggregation', 'candidate', 'task',
+  'provider', 'result', 'write'])
+const observationReasons = new Set(['enabled', 'not-authorized', 'prerequisites', 'route-changed', 'save-failed',
+  'received', 'bound', 'source-unavailable', 'identity-or-idle', 'empty', 'filtered', 'usable', 'repeated', 'out-of-order',
+  'window-changed', 'sampling-gap', 'generated', 'erasure-pending', 'source-changed', 'capacity', 'deduplicated',
+  'persisted', 'expired', 'revoked', 'queued', 'dispatched', 'started', 'proposed', 'committed', 'receipt-confirmed', 'closing'])
+const observationCounts = new Map()
+let observationFlush
+
+function recordObservationStage(phase, reason, count = 1) {
+  if (!desktopDiagnosticsEnabled || !observationPhases.has(phase)) return
+  const safeReason = observationReasons.has(reason) ? reason : formationFailure(reason).code
+  const key = phase + ':' + safeReason
+  observationCounts.set(key, (observationCounts.get(key) ?? 0) + count)
+  observationFlush ??= setTimeout(() => {
+    observationFlush = undefined
+    for (const [key, count] of observationCounts) {
+      const [phase, reason] = key.split(':')
+      writeDesktopDiagnostic({ type: 'observation-stage', phase, reason, count })
+    }
+    observationCounts.clear()
+  }, 2000).unref()
+}
 
 /** Local JSONL only. A broken diagnostic sink must not affect capture or models. */
 function writeDesktopDiagnostic(record, identity = undefined) {
@@ -82,7 +106,9 @@ function writeDesktopDiagnostic(record, identity = undefined) {
   try {
     let safe = { type: record.type }
     if (identity && record.type === 'desktop-runtime-start') Object.assign(safe, identity)
-    else if (record.type === 'desktop-main-config' || record.type === 'desktop-renderer-config') {
+    else if (record.type === 'observation-stage') {
+      safe = { type: record.type, phase: record.phase, reason: record.reason, count: record.count }
+    } else if (record.type === 'desktop-main-config' || record.type === 'desktop-renderer-config') {
       safe.settings = Object.fromEntries([...awarenessFlags, 'chatAuthorized', 'attentionGranted', 'imagesGranted',
         'visualGranted', 'backgroundGranted', 'runtimeEnabled', 'recipientBound'].filter(key => typeof record.settings?.[key] === 'boolean')
         .map(key => [key, record.settings[key]]))
@@ -496,6 +522,7 @@ function stopEvidence() {
   attentionRequest?.controller.abort()
   desktopEvidence.permissions(false)
   desktopEvidence.reset()
+  noteFormation?.resetObservation()
 }
 
 function observerStatusChanged(status) {
@@ -530,17 +557,50 @@ function readDesktopAwarenessPolicy(config = readStoredConfig()) {
   const consent = awareness?.consent
   if (consent?.agreed !== true || consent.version !== desktopPolicy.version
     || !Number.isSafeInteger(consent.acceptedAt) || consent.acceptedAt <= 0 || consent.acceptedAt > Date.now()) return disabled
-  let recipient = ''
+  const recipient = desktopChatRecipient(route)
+  if (consent.recipient !== recipient) return disabled
+  return { ...desktopPolicy.defaults, enabled: awareness.enabled === true, jevApiKey: awareness.jevApiKey,
+    cooldownSeconds: awareness.cooldownSeconds, desktopChatEnabled: !!recipient, desktopChatRecipient: recipient }
+}
+
+function desktopChatRecipient(route) {
   try {
     const url = new URL(route.baseUrl.trim()), model = route.model.trim()
     if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && model) {
       const identity = JSON.stringify([route.providerType, url.origin + url.pathname.replace(/\/+$/, ''), model])
-      if (identity.length <= 2048) recipient = identity
+      if (identity.length <= 2048) return identity
     }
   } catch { /* Local consent may be granted without configuring Chat. */ }
-  if (consent.recipient !== recipient) return disabled
-  return { ...desktopPolicy.defaults, enabled: awareness.enabled === true, jevApiKey: awareness.jevApiKey,
-    cooldownSeconds: awareness.cooldownSeconds, desktopChatEnabled: !!recipient, desktopChatRecipient: recipient }
+  return ''
+}
+
+function observationAuthorization(config) {
+  const { memory, consciousness } = /** @type {any} */ (config ?? {})
+  const policy = readDesktopAwarenessPolicy(config)
+  const recipient = desktopChatRecipient(consciousness)
+  const grant = observationGrant(memory?.observation, policy.desktopChatRecipient)
+  const canAuthorize = !!noteFormation && memory?.enabled === true && memory.formationEnabled === true
+    && policy.enabled && !!policy.desktopChatRecipient && consciousness?.providerType === 'openai-compatible'
+    && typeof consciousness.apiKey === 'string' && !!consciousness.apiKey.trim()
+  const routeChanged = memory?.observationRouteChanged === true
+    || !!memory?.observation && memory.observation.recipient !== recipient
+  const state = routeChanged ? 'route-changed' : !canAuthorize ? 'prerequisites'
+    : grant?.version === 2 ? 'enabled' : 'not-authorized'
+  return { grant: routeChanged ? undefined : grant, recipient, status: {
+    state, canAuthorize, canRevoke: !!memory?.observation || routeChanged,
+  } }
+}
+
+function preserveObservationAuthorization(previous, next) {
+  if (!next || typeof next !== 'object' || Array.isArray(next)) throw new Error('invalid-configuration')
+  const memory = { ...next.memory }
+  delete memory.observation
+  delete memory.observationRouteChanged
+  const stored = previous?.memory?.observation
+  if (previous?.memory?.observationRouteChanged === true
+    || stored && stored.recipient !== desktopChatRecipient(next.consciousness)) memory.observationRouteChanged = true
+  else if (stored) memory.observation = stored
+  return { ...next, memory }
 }
 
 /**
@@ -749,6 +809,10 @@ async function startDesktop(options = {}) {
         const memory = /** @type {any} */ (readStoredConfig()?.memory)
         return memory?.enabled === true && memory?.noteRecallEnabled === true
       },
+      observationGrant: () => observationAuthorization(readStoredConfig()).grant,
+      observationActive: () => readDesktopAwarenessPolicy().enabled,
+      observationAdmission: () => observationAuthorization(readStoredConfig()),
+      ...(desktopDiagnosticsEnabled && { observationDiagnostic: recordObservationStage }),
       readData: readDesktopData, writeData: writeDesktopData,
       embeddingConfig: options.noteV2?.embeddingConfig ?? (() => require('./note-embedding.cjs').resolveEmbeddingConfig(readStoredConfig())),
       ...(options.noteV2?.embeddingRequest && { embeddingRequest: options.noteV2.embeddingRequest }),
@@ -801,13 +865,49 @@ async function startDesktop(options = {}) {
       && event.senderFrame
       && event.senderFrame === stageView.webContents.mainFrame
       && stageOriginOf(event.senderFrame.url) === allowedOrigin)
-    registerStorageIpc(trusted, () => {
+    function configSaved() {
       if (desktopObserver.status().enabled && !readDesktopAwarenessPolicy().enabled) stopDesktopAwareness()
       const grant = desktopEvidence.permissions()
       desktopMainConfig(grant)
       if (attentionRequest && attentionRequest.epoch !== grant.attentionEpoch) attentionRequest.controller.abort()
-    })
+      noteFormation?.observationAuthorizationChanged()
+      recordObservationStage('authorization', observationAuthorization(readStoredConfig()).status.state)
+    }
+    registerStorageIpc(trusted, configSaved, preserveObservationAuthorization)
     if (noteFormation) {
+      recordObservationStage('authorization', observationAuthorization(readStoredConfig()).status.state)
+      ipcMain.handle('aisling:observation-memory:status', event => {
+        if (!trusted(event) || !noteFormation) throw new Error('untrusted-observation-settings')
+        return observationAuthorization(readStoredConfig(readDesktopData())).status
+      })
+      ipcMain.handle('aisling:observation-memory:set', (event, enabled, expectedRecipient) => {
+        if (!trusted(event) || !noteFormation || typeof enabled !== 'boolean') throw new Error('untrusted-observation-settings')
+        let changed = false
+        try {
+          updateStoredConfig(config => {
+            const { grant, recipient, status } = observationAuthorization(config)
+            if (enabled && (!status.canAuthorize || expectedRecipient !== recipient)) return
+            if (!config || (!enabled && !status.canRevoke)) return
+            const memory = { ...config.memory }
+            delete memory.observation
+            delete memory.observationRouteChanged
+            if (enabled) {
+              const legacy = grant?.version === 2 ? grant.legacy : grant && { app: grant.app, title: grant.title, field: grant.field }
+              memory.observation = { version: 2, id: grant?.id ?? randomUUID(), recipient, ...(legacy && { legacy }) }
+            }
+            changed = true
+            return { ...config, memory }
+          })
+        } catch {
+          recordObservationStage('authorization', 'save-failed')
+          throw new Error('observation-settings-save-failed')
+        }
+        if (changed) {
+          try { configSaved() }
+          catch { console.warn('[desktop] Saved configuration notification failed.') }
+        }
+        return observationAuthorization(readStoredConfig(readDesktopData())).status
+      })
       ipcMain.handle('aisling:note-recall:snapshot', event => {
         if (!trusted(event) || !noteFormation) throw new Error('Untrusted Note Recall request')
         return noteFormation.recallSnapshot()
@@ -873,7 +973,7 @@ async function startDesktop(options = {}) {
           return service.decide(key, true)
         } finally { confirming = false }
       })
-      for (const method of ['delivered', 'flush', 'next', 'prepare', 'submit', 'fail']) {
+      for (const method of ['delivered', 'flush', 'next', 'prepare', 'submit', 'fail', 'recordInteractiveObservation']) {
         ipcMain.handle('aisling:note-formation:' + method, async (event, ...args) => {
           const service = noteFormation
           if (!trusted(event) || !service) throw new Error('Untrusted Note Formation request')
@@ -900,7 +1000,35 @@ async function startDesktop(options = {}) {
       }
     }
     ipcMain.on('aisling:desktop-awareness:diagnostic', (event, record) => {
-      if (desktopDiagnosticsEnabled && trusted(event)) writeDesktopDiagnostic(record)
+      if (!desktopDiagnosticsEnabled || !trusted(event)) return
+      if (record?.type === 'observation-stage') {
+        if (record.phase === 'provider' && record.reason === 'started') recordObservationStage('provider', 'started')
+        return
+      }
+      writeDesktopDiagnostic(record)
+    })
+    const workspaceReader = require('./workspace-files.cjs').createWorkspaceReader(process.env.AISLING_WORKSPACE_ROOT || null)
+    ipcMain.handle('aisling:workspace:status', event => {
+      if (!trusted(event)) throw new Error('Untrusted workspace request')
+      return workspaceReader.status()
+    })
+    ipcMain.handle('aisling:workspace:set-root', (event, dir) => {
+      if (!trusted(event)) throw new Error('Untrusted workspace request')
+      return workspaceReader.setRoot(dir)
+    })
+    ipcMain.handle('aisling:workspace:choose-root', async event => {
+      if (!trusted(event)) throw new Error('Untrusted workspace request')
+      const picked = await dialog.showOpenDialog({ properties: ['openDirectory'] })
+      if (picked.canceled || !picked.filePaths?.[0]) return workspaceReader.status()
+      return workspaceReader.setRoot(picked.filePaths[0])
+    })
+    ipcMain.handle('aisling:workspace:list', (event, subpath) => {
+      if (!trusted(event)) throw new Error('Untrusted workspace request')
+      return workspaceReader.list(subpath)
+    })
+    ipcMain.handle('aisling:workspace:read', (event, filePath, startLine, maxLines) => {
+      if (!trusted(event)) throw new Error('Untrusted workspace request')
+      return workspaceReader.read(filePath, startLine, maxLines)
     })
     ipcMain.on('aisling:language:set', (event, language) => {
       if (!trusted(event) || (language !== 'en' && language !== 'zh-CN')) return
@@ -968,14 +1096,18 @@ async function startDesktop(options = {}) {
         const { context: _latest, ...status } = desktopObserver.status()
         // register refreshes permissions after identity; check the in-memory epoch before delivery.
         if (!trusted(event) || !observation || !desktopEvidence.isLocalCurrent(epoch)) {
+          recordObservationStage('source-binding', 'source-unavailable')
           writeDesktopDiagnostic({ type: 'source-rejected', requestId, reason: 'stale-evidence' })
           return { ...status, requestId, available: false }
         }
         writeDesktopDiagnostic(observation.sourceStamp ? { type: 'source-register', requestId, status: 'ok' }
           : { type: 'source-rejected', requestId, reason: identityFailure })
+        recordObservationStage('source-binding', observation.sourceStamp ? 'bound' : 'source-unavailable')
+        noteFormation?.acceptObservation(observation)
         return { ...status, requestId, available: true, context: observation }
       }
       catch (cause) {
+        noteFormation?.resetObservation()
         const { context: _latest, ...status } = desktopObserver.status()
         const reason = runtimeCodes.has(cause?.message) ? cause.message : 'invalid-sample'
         writeDesktopDiagnostic({ type: 'sample-failed', requestId, status: status.health, reason })
@@ -991,7 +1123,8 @@ async function startDesktop(options = {}) {
       if (!trusted(event)) throw new Error('Untrusted window image request')
       if ((stamp !== undefined && typeof stamp !== 'string') || extra.length) return
       const frame = await desktopEvidence.capture(stamp)
-      return trusted(event) ? frame : undefined
+      if (!trusted(event)) return
+      return frame
     })
     ipcMain.handle('aisling:desktop-evidence:grant', (event, enabled) => {
       if (!trusted(event) || typeof enabled !== 'boolean') throw new Error('Untrusted desktop evidence request')

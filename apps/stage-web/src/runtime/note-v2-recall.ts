@@ -1,6 +1,7 @@
 import { isValidTimestamp, type NoteRecallContext } from '@aisling/core'
 import type { NoteV2Store, NoteRelation, NoteV2Revision } from '../../../stage-desktop/memory-database/store'
-import { rankNoteHeads, safeText, terms } from '../../../stage-desktop/memory-text.mjs'
+import { eligibleConversationEvidence, rankNoteHeads, safeText, terms } from '../../../stage-desktop/memory-text.mjs'
+import { isObservationRef, observationSubject, observationTerms } from '../../../stage-desktop/observation-contract.mjs'
 import type { ConversationSession } from '../conversation/conversation-store'
 import { recallQuery } from './memory-recall'
 import { sourceRef } from './formation-evidence'
@@ -8,9 +9,15 @@ import { discoverCandidates } from '../../../stage-desktop/note-candidates.mjs'
 import speakers from '../../../stage-desktop/memory-subjects.json'
 
 type Head = Awaited<ReturnType<NoteV2Store['listRecallHeads']>>['notes'][number]
+type RecallHead = Pick<Head, 'note' | 'grounds'> & {
+  observation?: { app: string; title: string; kind: 'desktop-window' | 'foreground-window' | 'media-playback'; endedBy?: string;
+    reports: Array<{ reportedAt?: number; excerpt: string }>;
+    samples: Array<{ firstReadAt: number; lastReadAt: number; count: number; display: string; cited: string[] }>;
+    observedFrom: number; observedThrough: number; formedAt?: number }
+}
 export interface NoteV2RecallBridge {
   candidates?(query: string, version: string): Promise<{complete: boolean; vectorStatus: string; candidates: Array<{noteId: string; noteVersion: number; channels: string[]; score: number}>}>
-  snapshot(): Promise<{ reason: 'ready'; version: string; notes: Pick<Head, 'note' | 'grounds'>[] }
+  snapshot(): Promise<{ reason: 'ready'; version: string; notes: RecallHead[] }
     | { reason: 'disabled' | 'snapshot-changed' | 'index-incomplete' }>
   current(version: string): Promise<boolean>
   neighbors?(ids: string[], version: string, evolution?: boolean, history?: boolean): Promise<{ notes: Pick<Head, 'note' | 'grounds'>[]; relations: NoteRelation[];
@@ -34,8 +41,7 @@ async function originalSources(head: Pick<Head, 'note' | 'grounds'>, sessions: C
   for (const ref of head.grounds.evidence) {
     const matching = sessions.filter(session => session.id === ref.sessionId)
     const message = matching[0]?.messages[ref.messageIndex]
-    if (matching.length !== 1 || !message || (message.role !== 'user' && message.role !== 'assistant')
-      || typeof message.content !== 'string' || message.noteDerived || !safeText(message.content) || message.toolCalls?.length || message.toolCallId
+    if (matching.length !== 1 || !message || typeof message.content !== 'string' || !eligibleConversationEvidence(message)
       || (await sourceRef(ref.sessionId, ref.messageIndex, message)).digest !== ref.digest) return
     sources.push({ role: message.role, content: message.content, at: iso(message.createdAt) })
   }
@@ -43,7 +49,8 @@ async function originalSources(head: Pick<Head, 'note' | 'grounds'>, sessions: C
 }
 
 export async function prepareNoteV2Recall(bridge: NoteV2RecallBridge, sessions: ConversationSession[],
-  activeId: string, query: string, enabled: () => boolean, onUsed: () => void): Promise<NoteRecallContext | undefined> {
+  activeId: string, query: string, enabled: () => boolean, onUsed: () => void,
+  observationAllowed: () => boolean = () => false): Promise<NoteRecallContext | undefined> {
   if (!safeText(query)) return
   const text = recallQuery(query, sessions.find(session => session.id === activeId))
   const topics = new Set(terms(text).filter(word => word.length > 1 && !broad.has(word)))
@@ -53,7 +60,14 @@ export async function prepareNoteV2Recall(bridge: NoteV2RecallBridge, sessions: 
   if (!topics.size) return
   const snapshot = await bounded(bridge.snapshot(), 250)
   if (snapshot?.reason !== 'ready' || !enabled()) return
-  const eligible = snapshot.notes.filter(({ note, grounds }) => note.status === 'active'
+  const observationTopics = observationTerms(text).filter(word => !broad.has(word))
+  const observationHeads = observationAllowed() ? snapshot.notes.filter(({ note, grounds, observation }) =>
+      note.status === 'active' && note.subject === observationSubject && grounds.evidence.some(isObservationRef)
+      && observation && iso(observation.observedFrom) && iso(observation.observedThrough)
+      && safeText(note.content)) : []
+  let observed: RecallHead | undefined = rankNoteHeads(observationTopics.join(' '), observationHeads)[0]
+  const eligible = snapshot.notes.filter(({ note, grounds }) => note.status === 'active' && note.subject !== observationSubject
+    && grounds.evidence.every(ref => !isObservationRef(ref))
     && grounds.evidence.some(ref => ref.sessionId !== activeId)
     && (note.basis === 'direct' && note.kind !== 'pattern' || !!note.uncertainty)
     && safeText([note.content, note.uncertainty, ...(note.tags ?? [])].join(' ')))
@@ -65,8 +79,19 @@ export async function prepareNoteV2Recall(bridge: NoteV2RecallBridge, sessions: 
   const origins = new Map<string,string[]>()
   // Lexical/metadata fallback is ready while the optional remote query runs in Main.
   const local = discoverCandidates(text, eligible)
-  const hybrid = bridge.candidates ? await bounded(bridge.candidates(text, snapshot.version), 850).catch(() => undefined) : undefined
+  const hybrid = bridge.candidates && (eligible.length || observationHeads.length)
+    ? await bounded(bridge.candidates(text, snapshot.version), 850).catch(() => undefined) : undefined
   if (!enabled()) return
+  if (!observed && hybrid?.candidates.length && observationHeads.length) {
+    const obsById = new Map(observationHeads.map(head => [head.note.id, head]))
+    for (const item of hybrid.candidates) {
+      const match = obsById.get(item.noteId)
+      if (match && match.note.version === item.noteVersion) {
+        observed = match
+        break
+      }
+    }
+  }
   const merged = hybrid?.candidates ?? local.candidates.map(item => ({noteId: item.head.note.id, noteVersion: item.head.note.version, channels: item.channels}))
   if (bridge.candidates) {
     const known = new Map(eligible.map(head => [head.note.id,head]))
@@ -94,7 +119,8 @@ export async function prepareNoteV2Recall(bridge: NoteV2RecallBridge, sessions: 
           .slice(0, 16)
         paths = graph.paths?.filter(path => path.steps.length <= 2) ?? []
         const endpoints = new Set(relations.flatMap(relation => [relation.from, relation.to]))
-        const availableExtras = graph.notes.filter(head => endpoints.has(head.note.id) && known.get(head.note.id)?.note.version === head.note.version
+        const availableExtras = graph.notes.filter(head => head.note.subject !== observationSubject
+          && endpoints.has(head.note.id) && known.get(head.note.id)?.note.version === head.note.version
           && head.note.status === 'active' && head.grounds.evidence.some(ref => ref.sessionId !== activeId)
           && safeText([head.note.content, head.note.uncertainty, ...(head.note.tags ?? [])].join(' ')))
         const extra = availableExtras.filter(head => relations.some(relation => [relation.from,relation.to].includes(head.note.id) && (relation.type !== 'ASSOCIATED_WITH'
@@ -121,6 +147,31 @@ export async function prepareNoteV2Recall(bridge: NoteV2RecallBridge, sessions: 
     const sources = await originalSources(head, sessions)
     if (sources) verified.set(head.note.id, sources)
   }
+  if (!observed && historical) {
+    // One-hop navigation from a verified lexical seed. The link supplies relevance only.
+    observed = observationHeads.find(head => relations.some(relation => {
+      if (relation.type !== 'ASSOCIATED_WITH') return false
+      const other = relation.from === head.note.id ? relation.to : relation.to === head.note.id ? relation.from : undefined
+      return other && lexical.has(other) && verified.has(other)
+    }))
+  }
+  const observation = observed?.observation
+  const observedItems = observed && observation?.samples.length ? [true, false].map(full => JSON.stringify({
+    historicalDesktopObservation: true,
+    source: observation.kind === 'media-playback'
+      ? 'interactive-media-playback'
+      : observation.kind === 'foreground-window' ? 'foreground-window-text' : 'desktop-window-field',
+    display: full ? { app: observation.app, title: observation.title } : { title: observation.title.slice(0, 80) },
+    displaySamples: observation.samples.map(sample => ({ firstReadAt: iso(sample.firstReadAt),
+      ...(sample.lastReadAt !== sample.firstReadAt && { lastReadAt: iso(sample.lastReadAt), count: sample.count }),
+      ...(sample.cited.length && { supportingExcerpts: sample.cited }),
+      ...(full || !sample.cited.length ? { displayExcerpt: full ? sample.display : sample.display.slice(0, 130) } : {}),
+    })),
+    endedBy: observation.endedBy,
+    userReports: observation.reports.map(report => ({ reportedAt: iso(report.reportedAt), excerpt: full ? report.excerpt : report.excerpt.slice(0, 160) })),
+    recognition: { content: observed.note.content, basis: observed.note.basis, uncertainty: observed.note.uncertainty },
+    ...(full && { formedAt: iso(observation.formedAt), storedAt: iso(observed.note.createdAt) }),
+  })) : []
   relations = relations.filter(relation => verified.has(relation.from) && verified.has(relation.to))
   const temporal = relations.filter(relation => ['STATE_CHANGE', 'CONTINUES'].includes(relation.type)
     && (relation.order === 'event' || relation.order === 'report' && snapshot.notes.filter(head => [relation.from, relation.to].includes(head.note.id)).every(head => head.note.eventTime === null)))
@@ -185,9 +236,10 @@ export async function prepareNoteV2Recall(bridge: NoteV2RecallBridge, sessions: 
         ...(evolution && { evolution }), ...(history && { previousRecognition: history }), ...(retrieval && {retrieval}) }),
     })
   }
-  if (!pool.length) return
+  if (!pool.length && !observedItems.length) return
   return {
     current: async () => enabled() && await bounded(bridge.current(snapshot.version), 150) === true && enabled(),
+    usesDesktop: items => observedItems.some(item => items.includes(item)),
     select(raw, fits) {
       const rawKeys = new Set<string>((raw ? JSON.parse(raw) as Array<{ role: string; content: string }> : [])
         .map(item => item.role + ':' + normalized(item.content)))
@@ -210,6 +262,10 @@ export async function prepareNoteV2Recall(bridge: NoteV2RecallBridge, sessions: 
           selected.push(packed)
           hasLexical ||= item.lexical
         }
+      }
+      if (observationAllowed() && selected.length < 3) {
+        const observedItem = observedItems.find(item => fits([...selected, item]))
+        if (observedItem) selected.push(observedItem)
       }
       if (selected.length) onUsed()
       return selected

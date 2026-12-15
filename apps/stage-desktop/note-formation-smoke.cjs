@@ -9,7 +9,8 @@ const { startDesktop } = require('./desktop-app.cjs')
 const { noteFormationFixture } = require('./note-formation-test-host.cjs')
 
 const [phase, profile, resources] = process.argv.slice(2)
-assert(['default', 'write', 'reopen', 'erase', 'dev', 'autonomous', 'semantic', 'associative', 'reliability', 'productization'].includes(phase))
+assert(['default', 'write', 'reopen', 'erase', 'dev', 'autonomous', 'semantic', 'associative', 'reliability', 'productization',
+  'observation-authorize', 'observation-reopen'].includes(phase))
 let fixtureClock = Date.now()
 if (['semantic','associative'].includes(phase)) Date.now = () => fixtureClock
 assert.equal(fs.readFileSync(path.join(profile, '.note-formation-test'), 'utf8'), 'aisling-note-formation-p1-fixture\n')
@@ -54,6 +55,86 @@ async function until(predicate, description) {
   if (dev) web.on('console-message', details => {
     if (details.level === 'error') console.error(details.message)
   })
+  if (phase.startsWith('observation-')) {
+    const run = (fn, arg) => web.executeJavaScript('(' + fn.toString() + ')(' + JSON.stringify(arg) + ')')
+    const stored = () => JSON.parse(JSON.parse(fs.readFileSync(path.join(profile, 'aisling-store.json'), 'utf8'))['aisling.config.v1'])
+    const temporaryConfig = path.join(profile, 'aisling-store.json.tmp')
+    const openObservation = async authorize => {
+      const { $router, $pinia } = document.querySelector('#app').__vue_app__.config.globalProperties
+      const settings = $pinia._s.get('settings')
+      const bridge = window.aislingDesktop
+      const wait = async predicate => {
+        for (let i = 0; i < 200; i++) {
+          const result = predicate()
+          if (result) return result
+          await new Promise(resolve => setTimeout(resolve, 20))
+        }
+        throw new Error('Observation authorization UI did not reach the expected state')
+      }
+      const body = () => document.querySelector('.observation-settings')
+      const button = label => [...(body()?.querySelectorAll('button') ?? [])].find(node => node.textContent.trim() === label)
+      const expect = (value, expected) => { if (value !== expected) throw new Error(value + ' != ' + expected) }
+      await wait(() => settings.loaded)
+      if (authorize) {
+        const route = { ...settings.config.consciousness, baseUrl: 'https://fixture.invalid/v1', model: 'fixture', apiKey: 'synthetic' }
+        await settings.saveConsciousness(route)
+        await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
+        await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, enabled: true })
+        await settings.setMemoryEnabled(true)
+        await settings.setMemoryFormationEnabled(true)
+        const configKey = 'aisling.config.v1'
+        const stale = JSON.parse(bridge.storage.getItem(configKey))
+        const forged = { ...stale, memory: { ...stale.memory, observation: { version: 2, recipient: settings.chatRecipient,
+          id: '00000000-0000-0000-0000-000000000000' } } }
+        expect(bridge.storage.setItem(configKey, JSON.stringify(forged)), true)
+        expect((await bridge.observationMemory.set(true, 'different-route')).state, 'not-authorized')
+        await $router.push({ name: 'settings-memory' })
+        await wait(() => button('Allow observation memory'))
+        window.observationTestClick = async expected => {
+          ;(await wait(() => button('Allow observation memory'))).click()
+          await wait(() => body()?.textContent.includes(expected))
+          return (await bridge.observationMemory.status()).state
+        }
+      } else {
+        await $router.push({ name: 'settings-memory' })
+        await wait(() => body()?.textContent.includes('Observation memory is enabled.'))
+        await settings.setMemoryFormationEnabled(false)
+        await wait(() => body()?.textContent.includes('Enable Desktop Awareness and Formation'))
+        await settings.setMemoryFormationEnabled(true)
+        await wait(() => body()?.textContent.includes('Observation memory is enabled.'))
+        const route = { ...settings.config.consciousness }
+        await settings.saveConsciousness({ ...route, model: 'new-fixture' })
+        await wait(() => body()?.textContent.includes('The Chat route changed.'))
+        await settings.saveConsciousness(route)
+        await settings.acceptDesktopAwarenessConsent(settings.chatRecipient)
+        await settings.saveDesktopAwareness({ ...settings.config.desktopAwareness, enabled: true })
+        expect((await bridge.observationMemory.status()).state, 'route-changed')
+        ;(await wait(() => button('Allow observation memory'))).click()
+        await wait(() => body()?.textContent.includes('Observation memory is enabled.'))
+        ;(await wait(() => button('Turn off and delete observations'))).click()
+        await wait(() => body()?.textContent.includes('Observation memory has not been authorized.'))
+      }
+    }
+    const authorizing = phase === 'observation-authorize'
+    await run(openObservation, authorizing)
+    if (authorizing) {
+      const stale = JSON.stringify(stored())
+      fs.mkdirSync(temporaryConfig)
+      try {
+        assert.equal(await run(text => window.observationTestClick(text), 'Could not save observation memory settings.'), 'not-authorized')
+        assert.equal(stored().memory.observation, undefined)
+      } finally { fs.rmdirSync(temporaryConfig) }
+      assert.equal(await run(text => window.observationTestClick(text), 'Observation memory is enabled.'), 'enabled')
+      const id = stored().memory.observation.id
+      assert.match(id, /^[a-f0-9-]{36}$/)
+      assert.equal(await run(value => window.aislingDesktop.storage.setItem('aisling.config.v1', value), stale), true)
+      assert.equal(stored().memory.observation.id, id)
+    } else assert.equal(stored().memory.observation, undefined)
+    console.log(JSON.stringify({ phase, result: 'note-formation-passed' }))
+    clearTimeout(timeout)
+    app.quit()
+    return
+  }
   if (phase === 'default') {
     assert.equal(await web.executeJavaScript('Boolean(window.aislingDesktop?.noteFormation && !window.aislingDesktop.reflectionStorage && !window.aislingDesktop.memoryOrganization)'), true)
     assert(fs.existsSync(path.join(profile, 'memory-authority')))
@@ -375,7 +456,7 @@ async function until(predicate, description) {
     assert.equal((await invoke('review')).pending,0);assert.equal((await invoke('snapshot')).notes.length,1)
     const normalReviews=service.reviews
     service.reviews=async()=>{throw Error('synthetic read outage')}
-    await waitUi("document.querySelector('.memory-state[role=status]')?.textContent==='Memory is temporarily unavailable.'")
+    await waitUi("[...document.querySelectorAll('.memory-state[role=status]')].some(node=>node.textContent==='Memory is temporarily unavailable.')")
     assert.equal(await js("document.querySelectorAll('[data-review-key]').length"),0)
     service.reviews=normalReviews
     await waitUi("![...document.querySelectorAll('.memory-state[role=status]')].some(p=>p.textContent==='Memory is temporarily unavailable.')")

@@ -17,6 +17,8 @@ export interface OpenAICompatibleProviderOptions {
   /** Sampling temperature. OpenAI-compatible APIs conventionally accept 0–2. */
   temperature?: number
   supportsImages?: boolean
+  /** Send `stream_options: { include_usage: true }` on verified compatible routes. */
+  includeStreamUsage?: boolean
   /** Injectable fetch for tests; defaults to `globalThis.fetch`. */
   fetchImpl?: typeof fetch
 }
@@ -55,6 +57,7 @@ interface OpenAICompletionResponse {
 }
 
 interface OpenAIStreamChunk {
+  usage?: { prompt_tokens?: number; completion_tokens?: number }
   choices?: Array<{
     finish_reason?: string | null
     delta?: {
@@ -136,6 +139,7 @@ export async function openAIChatCompletion(
       model: options.model,
       messages: request.messages.map(message => toWireMessage(message, options.supportsImages === true)),
       stream: Boolean(onText),
+      ...(onText && options.includeStreamUsage ? { stream_options: { include_usage: true } } : {}),
     }
     const temperature = request.temperature ?? options.temperature
     if (Number.isFinite(temperature))
@@ -243,6 +247,7 @@ async function readStream(response: Response, onText: (text: string) => void, me
   let buffer = ''
   let dataLines: string[] = []
   let completed = false
+  let streamUsage: { inputTokens: number; outputTokens: number } | undefined
   if (metadata) Object.assign(metadata, { contentChars: 0, reasoningChars: 0, contentDeltaCount: 0,
     reasoningDeltaCount: 0, streamEventCount: 0, doneReceived: false, unsupportedContent: false, finishReason: 'unknown' })
 
@@ -265,6 +270,10 @@ async function readStream(response: Response, onText: (text: string) => void, me
     }
     if (chunk.error)
       throw new ProviderRequestError(response.status, chunk.error.message ?? 'Provider stream failed')
+    if (chunk.usage && Number.isSafeInteger(chunk.usage.prompt_tokens) && chunk.usage.prompt_tokens! >= 0
+      && Number.isSafeInteger(chunk.usage.completion_tokens) && chunk.usage.completion_tokens! >= 0) {
+      streamUsage = { inputTokens: chunk.usage.prompt_tokens!, outputTokens: chunk.usage.completion_tokens! }
+    }
     if (metadata) {
       metadata.streamEventCount!++
       const choice = chunk.choices?.[0], reasoning = choice?.delta?.reasoning_content
@@ -318,7 +327,8 @@ async function readStream(response: Response, onText: (text: string) => void, me
   }
 
   const toolCalls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call)
-  return toolCalls.length ? { text, toolCalls } : { text }
+  const measured = streamUsage ? { usage: streamUsage } : {}
+  return toolCalls.length ? { text, toolCalls, ...measured } : { text, ...measured }
 }
 
 async function readErrorBody(response: Response, timing?: (event: ChatRequestTiming['event'], errorKind?: ChatRequestTiming['errorKind']) => void): Promise<string> {

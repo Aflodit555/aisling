@@ -37,7 +37,7 @@ function fixture(enabled = false, replyText = false, authorized = true) {
   const env = { AISLING_DESKTOP_DIAGNOSTICS: enabled ? '1' : '0', AISLING_DESKTOP_DIAGNOSTICS_REPLY_TEXT: replyText ? '1' : '0',
     AISLING_WORKSPACE_HEAD: 'a'.repeat(40) }
   vm.runInNewContext(readFileSync(path.join(__dirname, 'desktop-app.cjs'), 'utf8'), {
-    module, __dirname, process: { env, platform: 'win32', pid: 123, ppid: 100, cwd: () => __dirname, uptime: () => 1 }, URL, AbortController, clearInterval,
+    module, __dirname, process: { env, platform: 'win32', pid: 123, ppid: 100, cwd: () => __dirname, uptime: () => 1 }, URL, AbortController, clearInterval, setTimeout, clearTimeout,
     console: { log() {}, warn() {} },
     require: name => {
       if (name === 'electron') return electron
@@ -86,7 +86,7 @@ function fixture(enabled = false, replyText = false, authorized = true) {
       if (name === './desktop-store.cjs') return { registerStorageIpc(_trusted, notify) { configSaved = notify },
         configureMemoryLifecycle(){},readDesktopData:()=>({}),writeDesktopData(){},readStoredConfig: () => { configReads++; return { desktopAwareness: awareness } } }
       if (name === './memory-authority.cjs') return { canStartNoteV2: () => true, readMigration: () => undefined }
-      if (name === './note-formation.cjs') return { createNoteFormationService: () => ({ privacy: {}, recover: async () => {}, configureMirror: async () => {}, close: async () => {} }) }
+      if (name === './note-formation.cjs') return { createNoteFormationService: () => ({ privacy: {}, recover: async () => {}, configureMirror: async () => {}, close: async () => {}, observationAuthorizationChanged() {}, resetObservation() {}, acceptObservation() {} }) }
       if (name === './desktop-judge.cjs') return { ...judgeModule, createTypeSafeJudge: () => judgeModule.createTypeSafeJudge({ fetchImpl: async (_url, options) => {
         requests.push(JSON.parse(options.body))
         if (respond) return respond(options.signal)

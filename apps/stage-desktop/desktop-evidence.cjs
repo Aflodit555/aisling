@@ -1,11 +1,13 @@
 const { observationTextFingerprint } = require('./desktop-activity.cjs')
 
 const WINDOW_TTL = 15_000
+const EMPTY_TEXT_COOLDOWN_MS = 15_000
 const FRESH_MS = 4500
 const FOCUS_LIMIT = 3
 
 function createDesktopEvidence({ windows, observer, config, now = Date.now }) {
   const sources = new Map()
+  const emptyTextUntil = new Map()
   let epoch = 0, attentionEpoch = 0, visualEpoch = 0, backgroundEpoch = 0
   let active = false, foreground, previous
   let backgroundBusy = false
@@ -13,6 +15,7 @@ function createDesktopEvidence({ windows, observer, config, now = Date.now }) {
   function reset() {
     epoch++
     sources.clear()
+    emptyTextUntil.clear()
     foreground = undefined
   }
 
@@ -54,6 +57,8 @@ function createDesktopEvidence({ windows, observer, config, now = Date.now }) {
         item.frames = item.frames.filter(frame => at - frame.capturedAt <= 12_000)
     }
     while (sources.size > FOCUS_LIMIT) sources.delete(sources.keys().next().value)
+    for (const [key, until] of emptyTextUntil) if (at >= until) emptyTextUntil.delete(key)
+    while (emptyTextUntil.size > 16) emptyTextUntil.delete(emptyTextUntil.keys().next().value)
   }
 
   function source(stamp) { prune(); return typeof stamp === 'string' ? sources.get(stamp) : undefined }
@@ -73,7 +78,10 @@ function createDesktopEvidence({ windows, observer, config, now = Date.now }) {
     const grant = permissions()
     if (!grant.local || (expectedEpoch !== undefined && grant.epoch !== expectedEpoch)) return
     if (typeof context?.targetHwnd !== 'string') return context
-    const identity = await windows.identify(context.targetHwnd)
+    const missingKernelText = !context.focus?.text?.trim()
+    const textKey = `${context.targetHwnd}\n${context.focus?.title ?? ''}`
+    const needsText = missingKernelText && now() >= (emptyTextUntil.get(textKey) ?? -Infinity)
+    const identity = await windows.identify(context.targetHwnd, '', false, needsText)
     if (grant.epoch !== permissions().epoch) return
     const reason = !identity ? 'identity-unavailable'
       : !identity.foreground ? 'identity-not-foreground'
@@ -85,7 +93,17 @@ function createDesktopEvidence({ windows, observer, config, now = Date.now }) {
       return context
     }
     const stamp = identity.sourceStamp
-    const snapshot = { ...context, sourceStamp: stamp, geometry: identity.geometry }
+    const fallbackText = needsText && typeof identity.text === 'string' && identity.text.trim()
+      ? identity.text.slice(0, 2000) : undefined
+    if (needsText) {
+      if (fallbackText) emptyTextUntil.delete(textKey)
+      else emptyTextUntil.set(textKey, now() + EMPTY_TEXT_COOLDOWN_MS)
+    } else if (!missingKernelText) emptyTextUntil.delete(textKey)
+    const snapshot = {
+      ...context,
+      ...(fallbackText ? { focus: { ...context.focus, text: fallbackText }, textFingerprint: observationTextFingerprint(fallbackText) } : {}),
+      sourceStamp: stamp, geometry: identity.geometry,
+    }
     const prior = source(stamp)
     sources.delete(stamp)
     sources.set(stamp, Object.assign(prior ?? {}, { seenAt: now(), latest: snapshot, foreground: snapshot,

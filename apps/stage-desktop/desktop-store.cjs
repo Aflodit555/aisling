@@ -1,6 +1,8 @@
 const { app, ipcMain } = require('electron')
 const fs = require('node:fs')
 const path = require('node:path')
+const { observationKey } = require('./observation-contract.mjs')
+const configKey = 'aisling.config.v1'
 
 /**
  * Thin Desktop persistence bridge. The renderer keeps its existing
@@ -52,7 +54,7 @@ function writeStore(data, file = storeFilePath(), flush = false) {
 
 /** @param {unknown} key */
 function isValidKey(key) {
-  return typeof key === 'string' && key.length > 0 && key.length <= 256
+  return typeof key === 'string' && key.length > 0 && key.length <= 256 && key !== observationKey
 }
 
 /**
@@ -61,8 +63,8 @@ function isValidKey(key) {
  * renderer-persisted settings (e.g. the Jev API Key) without an IPC round-trip.
  * @returns {Record<string, unknown> | null}
  */
-function readStoredConfig() {
-  const raw = readStore()['aisling.config.v1']
+function readStoredConfig(data = readStore()) {
+  const raw = data[configKey]
   if (typeof raw !== 'string')
     return null
   try {
@@ -72,6 +74,12 @@ function readStoredConfig() {
   catch {
     return null
   }
+}
+
+function updateStoredConfig(update) {
+  const data = readStore(true)
+  const next = update(readStoredConfig(data))
+  if (next) writeDesktopData({ ...data, [configKey]: JSON.stringify(next) })
 }
 
 function readStoredLanguage() {
@@ -86,7 +94,7 @@ function writeDesktopData(data){writeStore(data, storeFilePath(), true)}
 let registered = false
 
 /** @param {(event: Electron.IpcMainEvent) => boolean} trusted */
-function registerStorageIpc(trusted, onConfigSaved = () => {}) {
+function registerStorageIpc(trusted, onConfigSaved = () => {}, mergeConfig = (_previous, next) => next) {
   if (registered)
     return
   registered = true
@@ -111,7 +119,7 @@ function registerStorageIpc(trusted, onConfigSaved = () => {}) {
     try {
       const data = readStore(true)
       if(key==='aisling.conversations.v1'&&memoryLifecycle)memoryLifecycle.beforeConversationChange(data,{...data,[key]:value})
-      data[key] = value
+      data[key] = key === configKey ? JSON.stringify(mergeConfig(readStoredConfig(data), JSON.parse(value))) : value
       if(key==='aisling.conversations.v1'&&memoryLifecycle)Object.assign(data,memoryLifecycle.sanitizedData(data))
       writeStore(data)
       event.returnValue = true
@@ -128,4 +136,4 @@ function registerStorageIpc(trusted, onConfigSaved = () => {}) {
 
 }
 
-module.exports = { CHANNELS, registerStorageIpc, readStoredConfig, readStoredLanguage, readDesktopData, writeDesktopData,configureMemoryLifecycle }
+module.exports = { CHANNELS, registerStorageIpc, readStoredConfig, updateStoredConfig, readStoredLanguage, readDesktopData, writeDesktopData,configureMemoryLifecycle }

@@ -1,5 +1,5 @@
 import { createAutonomousContext, type CharacterOutput, type ChatMessage, type ConversationMessage, type DesktopActivitySnapshot,
-  type ImageInput, type Stimulus, type TurnRecord, type UserEnvironmentInput } from '@aisling/core'
+  type ImageInput, type Stimulus, type TurnRecord } from '@aisling/core'
 import { defineStore } from 'pinia'
 import { computed, onScopeDispose, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 
@@ -15,9 +15,9 @@ import {
   type ConversationSession,
 } from '../conversation/conversation-store'
 import { createAislingRuntime } from '../runtime/aisling'
-import { createAutonomousController, createAutonomousState, waitForDesktop, type DesktopObserverStatus } from '../runtime/autonomous'
-import { mediaIdentity, playingMedia } from '../runtime/desktop-observations'
-import { currentWindowAttachment } from '../runtime/desktop-visual'
+import { createAutonomousController, createAutonomousState, type DesktopObserverStatus } from '../runtime/autonomous'
+import { createDesktopPerceptionTools, detectRequiredFreshTool } from '../runtime/desktop-tools'
+import { createWorkspaceReadTools } from '../runtime/workspace-tools'
 import { PREFERENCE_ACKNOWLEDGEMENTS, recognizeEnvironmentGoal, recognizeInteractionPreference } from '../runtime/interaction-preference'
 import { resolvePersistentStorage } from '../storage/desktop-storage'
 import { createSituationWorkingState, isActivityObservationQuestion, isSituationCorrection } from '../runtime/situation-working-state'
@@ -39,12 +39,6 @@ export interface DisplayMessage {
 
 const SAVE_WARNING = 'Conversation history could not be saved. Changes are kept in memory for this run and may be lost on restart. Check available storage.'
 const READ_WARNING = 'Conversation storage could not be read. Existing stored data will not be overwritten. New changes are only in memory and may be lost on restart.'
-type EnvironmentTrace = (type: string, fields?: Record<string, unknown>) => void
-
-async function sha256(value: string | ArrayBuffer): Promise<string> {
-  const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : value
-  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('')
-}
 
 export type DesktopBridgeState = 'connected' | 'unavailable'
 
@@ -109,7 +103,6 @@ export const useStageStore = defineStore('stage', () => {
   const sending = ref(false)
   const environmentPending = ref(false)
   const environmentStatus = ref('')
-  let environmentTurn: AbortController | undefined
   const visionProcessing = ref(false)
   const autonomous = reactive(createAutonomousState())
   const userBusy = () => sending.value || visionProcessing.value
@@ -126,8 +119,10 @@ export const useStageStore = defineStore('stage', () => {
   }
   const desktop = window.aislingDesktop
   const noteV2Recall = desktop?.noteRecall
+  const canUseObservationMemory = () => autonomous.enabled && settings.observationAuthorized && !!settings.activeChatProvider
   const noteFormation = desktop?.noteFormation && createNoteFormation(desktop.noteFormation, freshSessions,
-    () => formationEnableThinking(settings.config.consciousness), userBusy)
+    () => formationEnableThinking(settings.config.consciousness), userBusy, canUseObservationMemory)
+  watch(userBusy, busy => { if (busy) noteFormation?.cancelObservation() }, { flush: 'sync' })
   if (noteFormation) {
     watch(() => settings.loaded && settings.config.memory.enabled && settings.config.memory.formationEnabled === true
       ? settings.activeChatProvider : undefined,
@@ -144,20 +139,65 @@ export const useStageStore = defineStore('stage', () => {
         try { window.aislingDesktop?.recordDesktopDiagnostic?.(record) }
         catch { /* The diagnostic bridge cannot affect production behavior. */ }
       } : undefined
-  const diagnosticSalt = diagnostic ? crypto.randomUUID() : ''
   const turnDiagnostics = new Map<string, Record<string, unknown>>()
   const situation = createSituationWorkingState({ diagnostic })
   const situationStatus = situation.status
   onScopeDispose(() => situation.dispose())
 
   let desktopChatLease = new AbortController()
+  let desktopMemoryLease = new AbortController()
   let desktopVisualLease = new AbortController()
+  watch([canUseObservationMemory, () => settings.config.memory.observation, noteRecallDesired], () => {
+    desktopMemoryLease.abort()
+    desktopMemoryLease = new AbortController()
+    noteFormation?.cancelObservation()
+  }, { flush: 'sync' })
+  onScopeDispose(() => desktopMemoryLease.abort())
   const canSendDesktopChat = () => autonomous.enabled && settings.desktopChatAuthorized && !!settings.activeChatProvider
+  const desktopPerceptionTools = createDesktopPerceptionTools({
+    isEnabled: () => autonomous.enabled,
+    canSendDesktopChat,
+    visualAllowed: () => settings.config.desktopAwareness.visualEnabled === true && !desktopVisualLease.signal.aborted,
+    getHotSnapshot: maxAgeMs => autonomousController.getHotSnapshot(maxAgeMs),
+    requestFreshContext: (notBefore, signal) => autonomousController.requestFreshContext(notBefore, signal),
+    observeWindow: (requestId, page, image) => window.aislingDesktop?.observeDesktopWindow?.(requestId, page, image) ?? Promise.resolve(undefined),
+    onSnapshot: snapshot => situation.observe(snapshot),
+  })
+  const workspaceRootActive = ref(false)
+  const workspaceRootName = ref('')
+  const workspaceReadTools = desktop?.workspaceFiles ? createWorkspaceReadTools(desktop.workspaceFiles) : []
+  if (desktop?.workspaceFiles) {
+    void desktop.workspaceFiles.status().then(s => {
+      workspaceRootActive.value = s.enabled
+      workspaceRootName.value = s.rootName ?? ''
+    }, () => {})
+  }
+  async function setWorkspaceRoot(dir: string | null): Promise<{ enabled: boolean; rootName?: string }> {
+    if (!desktop?.workspaceFiles) return { enabled: false }
+    const status = await desktop.workspaceFiles.setRoot(dir)
+    workspaceRootActive.value = status.enabled
+    workspaceRootName.value = status.rootName ?? ''
+    return status
+  }
+  async function chooseWorkspaceRoot(): Promise<{ enabled: boolean; rootName?: string }> {
+    if (!desktop?.workspaceFiles?.chooseRoot) return { enabled: false }
+    const status = await desktop.workspaceFiles.chooseRoot()
+    workspaceRootActive.value = status.enabled
+    workspaceRootName.value = status.rootName ?? ''
+    return status
+  }
+  const activeRuntimeTools = () => [
+    ...settings.activeTools,
+    ...(canSendDesktopChat() ? desktopPerceptionTools : []),
+    ...(workspaceRootActive.value ? workspaceReadTools : []),
+  ]
   const runtime = createAislingRuntime({
     getChatProvider: () => settings.activeChatProvider,
     getUserTextEnableThinking: () => userTextEnableThinking(settings.config.consciousness),
-    getTools: () => settings.activeTools,
+    getTools: activeRuntimeTools,
     getDesktopChatSignal: () => canSendDesktopChat() ? desktopChatLease.signal : undefined,
+    getDesktopMemorySignal: () => canUseObservationMemory() ? desktopMemoryLease.signal : undefined,
+    requiresFreshTool: (stimulus, history) => detectRequiredFreshTool(stimulus, history, activeRuntimeTools().map(tool => tool.name)),
     history: activeSession.messages,
     getRecallEvidence: stimulus => {
       memoryRecallDiagnostic.value = undefined
@@ -176,14 +216,14 @@ export const useStageStore = defineStore('stage', () => {
       const sessionId = activeSessionId.value
       return prepareNoteV2Recall(noteV2Recall, toRaw(sessionsList.value), sessionId, stimulus.text,
         () => noteRecallDesired.value && noteEpoch === epoch && activeSessionId.value === sessionId,
-        markNoteUsed)
+        markNoteUsed, canUseObservationMemory)
     }),
     getSituationContext: (stimulus, turnId, history) => canSendDesktopChat()
       ? situation.selectContext(stimulus, diagnostic
         ? selection => { turnDiagnostics.set(turnId, { ...selection, situationSelected: selection.reason === 'injected' }) }
         : undefined, history) : undefined,
     answerActivityObservation: situation.answerActivityObservation,
-    isEnvironmentQuestion: (text, previous) => recognizeEnvironmentGoal(text, previous) !== undefined,
+    isEnvironmentQuestion: text => recognizeEnvironmentGoal(text) !== undefined,
     onSituationFetch: situation.recordContextRequest,
     diagnostic: diagnostic ? record => {
       if (record.type === 'environment-wire' || record.type === 'environment-evidence') {
@@ -386,10 +426,16 @@ export const useStageStore = defineStore('stage', () => {
       }
       return
     }
-    if (event.type === 'tool:requested' || event.type === 'tool:started')
+    if (event.type === 'tool:requested' || event.type === 'tool:started') {
       searching.value = true
-    if (event.type === 'tool:completed' || event.type === 'tool:failed')
+      if (event.type === 'tool:started' && (event.toolName === 'inspect_desktop' || event.toolName === 'get_playing_media')) {
+        environmentPending.value = true
+      }
+    }
+    if (event.type === 'tool:completed' || event.type === 'tool:failed') {
       searching.value = false
+      environmentPending.value = false
+    }
   })
 
   function syncPersistenceStatus(): void {
@@ -430,6 +476,8 @@ export const useStageStore = defineStore('stage', () => {
       ...(noteDerived ? { noteDerived: true as const } : {}),
       ...(turn.visualDerived ? { visualDerived: true as const } : {}),
       ...(turn.observationMemoryDerived ? { observationMemoryDerived: true as const } : {}),
+      ...(turn.toolDerived ? { toolDerived: true as const } : {}),
+      ...(turn.evidenceKind ? { evidenceKind: turn.evidenceKind } : {}),
       ...(turn.environmentRequested ? { environmentRequested: true as const } : {}),
       ...(turn.environmentUnavailable ? { environmentUnavailable: true as const } : {}),
       ...(turn.activityDerived || stimulus.kind === 'visual' ? { activityDerived: true as const } : {}) }
@@ -442,111 +490,22 @@ export const useStageStore = defineStore('stage', () => {
     persistActiveSession()
     if (!turn.environmentRequested && !conversationStore.getPersistenceError() && (userIndex !== undefined || autonomousReply)) {
       const indices = [...(userIndex === undefined ? [] : [userIndex]),
-        ...(noteDerived || delivered.activityDerived ? [] : [sessionMessages.value.length - 1])]
+        ...(noteDerived || delivered.activityDerived || delivered.toolDerived ? [] : [sessionMessages.value.length - 1])]
       if (indices.length) noteFormation?.delivered(sessionId, indices)
+    }
+    if (turn.toolObservations?.length && canUseObservationMemory() && !conversationStore.getPersistenceError()) {
+      for (const observation of turn.toolObservations) {
+        noteFormation?.recordInteractiveObservation(observation)
+      }
     }
     if (!turn.environmentRequested) void emotion.judge(sessionMessages.value)
   }
 
   function cancelEnvironmentRequest(): void {
-    environmentTurn?.abort('environment-cancelled')
-  }
-
-  async function collectEnvironment(goal: UserEnvironmentInput['goal'], requestId: string, notBefore: number,
-    signal: AbortSignal, captureSignal: AbortSignal, trace?: EnvironmentTrace): Promise<UserEnvironmentInput> {
-    const provider = settings.activeChatProvider
-    if (!autonomous.enabled) {
-      trace?.('environment-evidence', { phase: 'capture', status: 'disabled' })
-      throw new Error('Enable Desktop Awareness to check your environment.')
-    }
-    if (!canSendDesktopChat()) {
-      trace?.('environment-evidence', { phase: 'capture', status: 'chat-permission' })
-      throw new Error('Desktop evidence sharing is not authorized.')
-    }
-    const isAuthorized = () => !signal.aborted && provider === settings.activeChatProvider && canSendDesktopChat()
-    const unavailable = (failure: NonNullable<UserEnvironmentInput['failure']>): UserEnvironmentInput =>
-      ({ goal, requestId, signal, isAuthorized, failure })
-    if (goal === 'media') {
-      const context = await autonomousController.requestFreshContext(notBefore, captureSignal)
-      trace?.('environment-sample', { phase: 'capture', notBefore, status: context ? 'ok' : 'desktop-unavailable',
-        sequence: context?.sequence, capturedAt: context?.capturedAt, count: context?.media.length })
-      if (!context) {
-        const reason = autonomous.healthReason
-        if (reason) trace?.('environment-evidence', { phase: 'capture', status: 'desktop-unavailable', reason })
-        return unavailable('desktop-unavailable')
-      }
-      if (context.mediaUnavailable) {
-        trace?.('environment-evidence', { phase: 'capture', status: 'media-sample-unavailable' })
-        return unavailable('desktop-unavailable')
-      }
-      const target = playingMedia(context.media)
-      if (!target) {
-        const status = !context.media.length ? 'media-absent'
-          : context.media.some(item => !item.app.trim() || !item.title.trim()) ? 'media-metadata-unavailable' : 'media-invalid-or-ambiguous'
-        trace?.('environment-evidence', { phase: 'capture', status, count: context.media.length })
-        return unavailable(status === 'media-absent' ? status : 'media-metadata-unavailable')
-      }
-      if (trace) void sha256(diagnosticSalt + mediaIdentity(target)).then(mediaHash => trace('environment-evidence', {
-        status: 'ok', sequence: context.sequence, count: context.media.length, mediaHash, artistPresent: !!target.artist.trim(),
-      })).catch(() => {})
-      const snapshot = { capturedAt: context.capturedAt, sequence: context.sequence }
-      return { goal, requestId, target: { ...target }, snapshot, signal, isAuthorized }
-    }
-    const visualAllowed = settings.config.desktopAwareness.visualEnabled === true
-    const visualLease = desktopVisualLease.signal
-    const observe = window.aislingDesktop?.observeDesktopWindow
-    let observation: Awaited<ReturnType<NonNullable<typeof observe>>>
-    try {
-      observation = observe && await waitForDesktop(observe(requestId, goal === 'current-page', visualAllowed && provider?.supportsImages === true), captureSignal)
-    } catch (error) {
-      captureSignal.throwIfAborted()
-      trace?.('environment-sample', { phase: 'capture', status: 'failed', reason: 'bridge-error' })
-      if (import.meta.env.DEV) console.warn('Window observation failed', requestId, error)
-      return unavailable('desktop-unavailable')
-    }
-    captureSignal.throwIfAborted()
-    if (observation?.requestId === requestId && 'timedOut' in observation) {
-      trace?.('environment-sample', { phase: 'capture', status: 'timeout' })
-      return unavailable('desktop-unavailable')
-    }
-    if (observation?.requestId === requestId && 'reason' in observation) {
-      const { reason } = observation
-      trace?.('environment-sample', { phase: 'capture',
-        status: reason === 'window-sampling-failed' ? 'desktop-unavailable' : 'identity-unconfirmed', reason })
-      return unavailable('identity-unconfirmed')
-    }
-    const context = observation && 'context' in observation ? observation.context : undefined
-    const at = Date.now()
-    const stale = observation?.requestId === requestId && context && Number.isSafeInteger(context.capturedAt)
-      && (context.capturedAt < notBefore || context.capturedAt > at || at - context.capturedAt > 4500)
-    const verified = observation?.requestId === requestId && context && Number.isSafeInteger(context.sequence)
-      && context.sequence! > 0 && Number.isSafeInteger(context.capturedAt) && context.capturedAt >= notBefore
-      && context.capturedAt <= at && at - context.capturedAt <= 4500
-      && context.sourceStamp && context.geometry && context.textFingerprint && /^[1-9]\d*$/.test(context.targetHwnd)
-      && context.focus.app.trim() && context.focus.title.trim()
-    trace?.('environment-sample', { phase: 'capture', notBefore, status: verified ? 'ok' : 'identity-unconfirmed',
-      reason: stale ? 'stale-evidence' : observation && observation.requestId !== requestId ? 'invalid-request' : undefined,
-      sequence: context?.sequence, capturedAt: context?.capturedAt, sourceVerified: !!verified, uiaPresent: !!context?.focus.text.trim(),
-      fromStageHandoff: verified && observation && 'fromStageHandoff' in observation ? observation.fromStageHandoff : undefined })
-    if (!verified || !context || !observation || !('context' in observation)) return unavailable(stale ? 'stale-evidence' : 'identity-unconfirmed')
-    const { focus, sourceStamp, geometry } = context
-    const rawFrame = observation.frame
-    const frame = visualAllowed && provider?.supportsImages && !visualLease.aborted && rawFrame?.sequence === context.sequence && rawFrame
-      ? currentWindowAttachment(rawFrame, context, at) : undefined
-    if (trace) {
-      const status = frame || focus.text.trim() ? 'ok' : !visualAllowed ? 'visual-disabled' : provider?.supportsImages ? 'frame-unavailable' : 'unsupported-image-route'
-      const reason = !frame && visualAllowed && provider?.supportsImages && !visualLease.aborted
-        && (goal === 'foreground' || !focus.text.trim()) ? 'window-image-unusable' : undefined
-      void Promise.all([sha256(diagnosticSalt + sourceStamp), frame && sha256(frame.image.data)]).then(([sourceHash, imageHash]) =>
-        trace('environment-evidence', { phase: 'capture', status, reason, sequence: context.sequence, sourceHash, imageHash, uiaPresent: !!focus.text.trim(),
-          supportsImages: provider?.supportsImages === true, imageCount: frame ? 1 : 0, imageBytes: frame?.image.data.byteLength,
-          imageMime: frame?.image.mimeType, imageWidth: frame?.evidence.width, imageHeight: frame?.evidence.height,
-          imageSequence: frame?.evidence.snapshot.sequence, imageCapturedAt: frame?.evidence.snapshot.capturedAt })).catch(() => {})
-    }
-    if (!focus.text.trim() && !frame) return unavailable('frame-unavailable')
-    const snapshot = { capturedAt: context.capturedAt, targetHwnd: context.targetHwnd, sequence: context.sequence, sourceStamp, geometry }
-    return { goal, requestId, target: focus, snapshot, frame, signal: frame ? AbortSignal.any([signal, visualLease]) : signal,
-      isAuthorized: () => isAuthorized() && (!frame || !visualLease.aborted) }
+    if (!environmentPending.value) return
+    desktopChatLease.abort('environment-cancelled')
+    desktopChatLease = new AbortController()
+    environmentPending.value = false
   }
 
   function sendStimulus(stimulus: Stimulus, upload?: { image?: ImageInput; signal: AbortSignal }): void {
@@ -573,32 +532,7 @@ export const useStageStore = defineStore('stage', () => {
 
     sending.value = true
     environmentStatus.value = ''
-    let previousUser: ConversationMessage | undefined
-    if (stimulus.kind === 'user-text') {
-      for (let index = sessionMessages.value.length - 1; index >= 0; index--) {
-        const message = sessionMessages.value[index]!
-        if (message.role !== 'user') continue
-        previousUser = message
-        break
-      }
-    }
-    const previousAge = stimulus.at - (previousUser?.createdAt ?? -Infinity)
-    const recentUser = previousAge >= 0 && previousAge <= 120_000 ? previousUser : undefined
-    const recentMedia = recentUser?.environmentRequested === true && (recentUser.mediaRequested === true
-      || recognizeEnvironmentGoal(recentUser.content ?? '') === 'media')
-    const lastMessage = sessionMessages.value.at(-1)
-    const mediaAnswered = lastMessage?.role === 'assistant' && lastMessage.environmentRequested === true && !lastMessage.environmentUnavailable
-    const goal = stimulus.kind === 'user-text'
-      ? recognizeEnvironmentGoal(stimulus.text, recentUser?.content ?? undefined, recentMedia, mediaAnswered) : undefined
-    const trace: EnvironmentTrace | undefined = diagnostic && stimulus.kind === 'user-text'
-      ? (type, fields) => diagnostic({ ...fields, type, at: Date.now(), requestId: stimulus.id, goal: goal ?? 'unmatched' }) : undefined
-    trace?.('environment-request', { status: goal ? 'ok' : 'unmatched', notBefore: stimulus.at })
-    const environmentRequested = goal !== undefined || (stimulus.kind === 'user-text' && isActivityObservationQuestion(stimulus.text))
-    const environment = goal && goal !== 'recent-activity' ? new AbortController() : undefined
-    if (environment) {
-      environmentTurn = environment
-      environmentPending.value = true
-    }
+    const environmentRequested = stimulus.kind === 'user-text' && isActivityObservationQuestion(stimulus.text)
     usedNoteEvidence = false
     if (stimulus.kind === 'user-text') memoryRecallDiagnostic.value = undefined
     const correction = stimulus.kind === 'user-text' && isSituationCorrection(stimulus.text)
@@ -611,8 +545,7 @@ export const useStageStore = defineStore('stage', () => {
     if (userMessage) {
       messages.value = [...messages.value, { role: 'user', content: userMessage.content }]
       sessionMessages.value = [...sessionMessages.value, { ...userMessage, createdAt: Date.now(),
-        ...(environmentRequested && { environmentRequested: true as const }),
-        ...(goal === 'media' && { mediaRequested: true as const }) }]
+        ...(environmentRequested && { environmentRequested: true as const }) }]
 
       const session = conversationStore.get(activeSessionId.value)
       if (session && session.title === DEFAULT_SESSION_TITLE && userMessage.content.trim()) {
@@ -624,51 +557,8 @@ export const useStageStore = defineStore('stage', () => {
 
     let diagnosticTurnId: string | undefined, diagnosticDelivered = false
     let diagnosticOutcome = 'not-delivered'
-    let evidenceSignal: AbortSignal | undefined
-    const run = async () => {
-      if (!environment || !goal || goal === 'recent-activity') return runtime.ingest(stimulus, undefined, upload)
-      const provider = settings.activeChatProvider
-      const signal = AbortSignal.any([environment.signal, desktopChatLease.signal])
-      const captureDeadline = AbortSignal.timeout(8_000)
-      const captureSignal = AbortSignal.any([signal, captureDeadline])
-      let evidence: UserEnvironmentInput
-      try {
-        evidence = await collectEnvironment(goal, stimulus.id, stimulus.at, signal, captureSignal, trace)
-      } catch (error) {
-        if (captureDeadline.aborted && error === captureDeadline.reason) {
-          trace?.('environment-sample', { phase: 'capture', status: 'timeout' })
-          evidence = { goal, requestId: stimulus.id, signal, failure: 'desktop-unavailable',
-            isAuthorized: () => !signal.aborted && provider === settings.activeChatProvider && canSendDesktopChat() }
-        }
-        else {
-          if (!signal.aborted && canSendDesktopChat()) trace?.('environment-sample', { phase: 'capture', status: 'failed', reason: 'bridge-error' })
-          throw error
-        }
-      }
-      const providerDeadline = AbortSignal.timeout(30_000)
-      const input = { ...evidence, signal: AbortSignal.any([evidence.signal, providerDeadline]) }
-      evidenceSignal = input.signal
-      const pending = runtime.ingest(stimulus, undefined, undefined, input)
-      if (diagnostic) void pending.then(turn => { if (input.signal.aborted) turnDiagnostics.delete(turn.id) })
-      const turn = await waitForDesktop(pending, input.signal).catch(error => {
-        if (providerDeadline.aborted && error === providerDeadline.reason) {
-          trace?.('environment-wire', { status: 'failed', reason: 'provider-timeout' })
-          throw new Error('The chat provider timed out.')
-        }
-        throw error
-      })
-      if (turn.status === 'completed' && turn.output?.text.trim()) {
-        if (input.requestId !== turn.stimulus.id || !input.isAuthorized())
-          throw new Error('Desktop evidence sharing is not authorized.')
-        if (!input.failure && !turn.environmentUnavailable)
-          trace?.('environment-sample', { phase: 'delivery', turnId: turn.id, status: 'ok',
-            capturedAt: input.snapshot.capturedAt, sequence: input.snapshot.sequence, sourceVerified: goal !== 'media' })
-      }
-      return turn
-    }
-    void run().then((turn) => {
+    void runtime.ingest(stimulus, undefined, upload).then((turn) => {
       if (activeSessionId.value !== formationSessionId) return
-      evidenceSignal?.throwIfAborted()
       diagnosticTurnId = turn.id
       diagnosticOutcome = turn.status === 'failed' ? 'generation-failed' : 'empty'
       if (!upload?.signal.aborted && turn.status === 'completed' && turn.output?.text.trim()) {
@@ -677,19 +567,12 @@ export const useStageStore = defineStore('stage', () => {
         diagnosticOutcome = turn.environmentUnavailable ? 'unavailable-replied' : 'delivered'
       } else {
         if (partialIndex >= 0) messages.value.splice(partialIndex, 1)
-        if (environment) environmentStatus.value = 'No reply right now. Try again in a moment.'
-        else if (turn.status === 'failed' && !upload?.signal.aborted) messages.value.push({ role: 'error', content: t(turn.error ?? 'Something went wrong.') })
+        if (turn.status === 'failed' && !upload?.signal.aborted) messages.value.push({ role: 'error', content: t(turn.error ?? 'Something went wrong.') })
       }
-      trace?.('environment-result', { phase: 'delivery', turnId: turn.id, status: diagnosticOutcome })
     }).catch((error: unknown) => {
-      trace?.('environment-result', { phase: evidenceSignal ? 'delivery' : 'capture',
-        status: error === 'environment-cancelled' ? 'cancelled' : 'not-delivered' })
-      if (activeSessionId.value !== formationSessionId || error === 'environment-cancelled') return
-      const issue = error instanceof Error ? error.message : 'A fresh desktop sample is unavailable.'
-      if (environment) environmentStatus.value = !evidenceSignal && !autonomous.enabled ? 'Enable Desktop Awareness to check your environment.'
-        : !evidenceSignal && settings.activeChatProvider && !settings.desktopChatAuthorized ? 'Desktop evidence sharing is not authorized.'
-          : 'No reply right now. Try again in a moment.'
-      else messages.value.push({ role: 'error', content: t(issue) })
+      if (activeSessionId.value !== formationSessionId) return
+      const issue = error instanceof Error ? error.message : 'Something went wrong.'
+      messages.value.push({ role: 'error', content: t(issue) })
     }).finally(() => {
       if (diagnostic && diagnosticTurnId) {
         const trace = turnDiagnostics.get(diagnosticTurnId)
@@ -701,10 +584,7 @@ export const useStageStore = defineStore('stage', () => {
       runtime.resetHistory(sessionMessages.value)
       partialIndex = -1
       sending.value = false
-      if (environment && environmentTurn === environment) {
-        environmentTurn = undefined
-        environmentPending.value = false
-      }
+      environmentPending.value = false
       if (upload?.signal === imageTurn?.signal) imageTurn = undefined
     })
   }
@@ -759,7 +639,7 @@ export const useStageStore = defineStore('stage', () => {
 
   function switchSession(id: string): void {
     autonomousController.noteHumanInteraction()
-    if (sending.value && !environmentTurn) return
+    if (sending.value && !environmentPending.value) return
     const session = conversationStore.get(id)
     if (!session)
       return
@@ -779,7 +659,7 @@ export const useStageStore = defineStore('stage', () => {
 
   function newConversation(): void {
     autonomousController.noteHumanInteraction()
-    if (sending.value && !environmentTurn) return
+    if (sending.value && !environmentPending.value) return
     cancelEnvironmentRequest()
     cancelPreparingUpload()
     if (noteFormation) noteFormation.flush(activeSessionId.value)
@@ -847,5 +727,9 @@ export const useStageStore = defineStore('stage', () => {
     sessions: sessionsList,
     switchSession,
     visionProcessing,
+    workspaceRootActive,
+    workspaceRootName,
+    setWorkspaceRoot,
+    chooseWorkspaceRoot,
   }
 })

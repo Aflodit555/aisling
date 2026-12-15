@@ -3,6 +3,13 @@ export function safeText(text) {
     && !/password|api.?key|access.?token|secret|验证码|密码|口令|密钥|令牌|身份证|银行卡|\bsk-[\w-]{8,}|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\d{7,}|[A-Za-z0-9_+/=-]{32,}/i.test(text)
 }
 
+export function eligibleConversationEvidence(message) {
+  return !!message && ['user', 'assistant'].includes(message.role) && typeof message.content === 'string'
+    && !message.environmentRequested && !message.activityDerived && !message.noteDerived && !message.visualDerived
+    && !message.observationMemoryDerived && !message.toolDerived && !message.autonomousContext
+    && !message.toolCalls?.length && !message.toolCallId && safeText(message.content)
+}
+
 export function terms(text) {
   const result = []
   for (const run of text.normalize('NFKC').toLowerCase().match(/[\p{Script=Han}]+|[a-z0-9]+/gu) ?? []) {

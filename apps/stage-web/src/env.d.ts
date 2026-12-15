@@ -3,6 +3,10 @@
 interface Window {
   Live2DCubismCore?: unknown
   aislingDesktop?: {
+    observationMemory?: {
+      status(): Promise<ObservationMemoryStatus>
+      set(enabled: boolean, recipient?: string): Promise<ObservationMemoryStatus>
+    }
     obsidianMirror?: {
       configure(): Promise<{running: boolean; error: string}>
       status(): Promise<{running: boolean; error: string}>
@@ -10,6 +14,7 @@ interface Window {
     }
     noteFormation?: import('./runtime/note-formation').NoteFormationBridge
     noteRecall?: import('./runtime/note-v2-recall').NoteV2RecallBridge
+    workspaceFiles?: import('./runtime/workspace-tools').WorkspaceFilesBridge
     noteReview?: {
       list(): Promise<{ ready: boolean; pending: number; forming: boolean; failed: boolean; embeddingConfigured?: boolean;
         formation?: import('./runtime/note-formation').FormationStatus
@@ -48,6 +53,12 @@ interface Window {
     /** Minimal `localStorage`-shaped bridge backed by Electron userData. */
     storage?: Pick<Storage, 'getItem' | 'setItem'>
   }
+}
+
+interface ObservationMemoryStatus {
+  state: 'enabled' | 'not-authorized' | 'prerequisites' | 'route-changed'
+  canAuthorize: boolean
+  canRevoke: boolean
 }
 
 declare module '*.vue' {

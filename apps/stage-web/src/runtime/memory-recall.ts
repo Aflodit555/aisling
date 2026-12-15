@@ -72,8 +72,9 @@ export function recallForModel(evidence: string): { evidence: string; sources: R
 export { safeText, terms } from '../../../stage-desktop/memory-text.mjs'
 
 function isVagueFollowup(text: string): boolean {
+  if (/^\s*(?:how (?:do|did) you know(?: (?:that|this))?|when did you see (?:it|that|this))\s*[?!.,]*\s*$/iu.test(text)) return true
   const plain = text.normalize('NFKC').replace(/[\s，。！？、,.!?]/gu, '')
-  return /^(?:(?:你)?还记得(?:有)?什么(?:吗|呢)?|还有(?:什么)?(?:吗|呢)?|然后呢|继续(?:说)?|再说说|具体呢|为什么|你确定吗|真的吗)$/u.test(plain)
+  return /^(?:(?:你)?还记得(?:有)?什么(?:吗|呢)?|还有(?:什么)?(?:吗|呢)?|然后呢|继续(?:说)?|再说说|具体呢|为什么|你确定吗|真的吗|(?:你)?(?:是)?(?:怎么知道|什么时候看到)的?)$/u.test(plain)
 }
 
 export function recallQuery(query: string, session: ConversationSession | undefined): string {
@@ -106,7 +107,8 @@ export function retrieveRecall(sessions: readonly ConversationSession[], activeI
       scanned += message.content?.length ?? 0
       if (scanned > RECALL_LIMITS.scanChars || performance.now() - start > RECALL_LIMITS.scanMs) return empty()
       if ((message.role !== 'user' && message.role !== 'assistant') || typeof message.content !== 'string'
-        || message.environmentRequested || message.noteDerived || message.activityDerived || message.visualDerived || message.observationMemoryDerived || (!includeAutonomous && message.autonomousContext)
+        || message.environmentRequested || message.noteDerived || message.activityDerived || message.visualDerived || message.observationMemoryDerived
+        || message.toolDerived || (!includeAutonomous && message.autonomousContext)
         || message.toolCalls?.length || message.toolCallId || current.has(message.content) || !safeText(message.content)) continue
       const basis = message.role === 'assistant' ? normalizeAutonomousContext(message.autonomousContext) : undefined
       records.push({ sessionId: session.id, messageIndex, messageId: null, role: message.role,

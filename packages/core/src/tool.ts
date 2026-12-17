@@ -3,7 +3,7 @@ import type { ImageInput } from './vision'
 
 /**
  * Minimal tool domain: a `Tool` is a named capability the character can invoke
- * (web search, desktop perception, later files/code). It is NOT an agent framework —
+ * (web search, desktop perception, read-only workspace files). It is NOT an agent framework —
  * there is no planning, memory, or multi-agent loop here.
  */
 
